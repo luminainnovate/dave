@@ -4529,6 +4529,80 @@ def _detect_sibling_test_commands(project_dir: str) -> list:
     return cmds
 
 
+# Lockfile entries npm may legitimately leave uninstalled: optional packages and
+# ones built for another platform (esbuild's and rollup's per-OS binaries).
+_PLATFORM_KEYS = ("os", "cpu", "libc")
+
+
+def _lock_unsatisfied(pkg_dir: str) -> str:
+    """
+    The first package-lock.json entry that node_modules does not hold, or "".
+
+    Reads each installed package's own package.json rather than npm's hidden
+    lockfile, so it answers the same for a tree installed by `npm ci`, by an
+    agent's `npm install`, or by hand: is the version the lock names on disk?
+    """
+    try:
+        with open(os.path.join(pkg_dir, "package-lock.json"), "r", encoding="utf-8") as f:
+            packages = json.load(f).get("packages", {})
+    except (OSError, ValueError):
+        return ""
+    for key, entry in packages.items():
+        if not key.startswith("node_modules/") or not isinstance(entry, dict):
+            continue
+        if entry.get("optional") or entry.get("inBundle") or any(k in entry for k in _PLATFORM_KEYS):
+            continue
+        path = os.path.join(pkg_dir, key)
+        if entry.get("link"):
+            if not os.path.exists(path):
+                return key[len("node_modules/"):]
+            continue
+        try:
+            with open(os.path.join(path, "package.json"), "r", encoding="utf-8") as f:
+                installed = json.load(f).get("version")
+        except (OSError, ValueError):
+            return key[len("node_modules/"):]
+        if entry.get("version") and installed != entry.get("version"):
+            return key[len("node_modules/"):]
+    return ""
+
+
+def stale_installs(project_dir: str) -> list:
+    """
+    The npm packages, root and immediate children, whose node_modules no longer
+    match their package-lock.json, as (relative dir, first missing package).
+
+    A build never installed anything: node_modules was whatever the workspace
+    already held. So a branch that merged its base - which a conflict fix has to
+    do - inherited every dependency the base had added since, uninstalled. The
+    first CI-fix build for veriform-ui PR #369 merged main's org chart and then
+    failed its test gate on 26 suites that could not import `d3-hierarchy`, with
+    all 918 tests passing: an iteration spent on a missing `npm ci`, and handed
+    to an agent as failures to fix in code. Same depth as the test gate's
+    sibling packages, because those are the suites it runs.
+    """
+    dirs = [""]
+    try:
+        entries = sorted(os.listdir(project_dir))
+    except OSError:
+        entries = []
+    for entry in entries:
+        if entry.startswith(".") or entry in SKELETON_SKIP_DIRS:
+            continue
+        if os.path.isdir(os.path.join(project_dir, entry)):
+            dirs.append(entry)
+    stale = []
+    for rel in dirs:
+        pkg_dir = os.path.join(project_dir, rel) if rel else project_dir
+        if not (os.path.isfile(os.path.join(pkg_dir, "package.json"))
+                and os.path.isfile(os.path.join(pkg_dir, "package-lock.json"))):
+            continue
+        missing = _lock_unsatisfied(pkg_dir)
+        if missing:
+            stale.append((rel or ".", missing))
+    return stale
+
+
 def detect_test_command(project_dir: str) -> str:
     """
     The command that decides whether this project's tests pass, or "" if none.
@@ -6512,6 +6586,12 @@ if __name__ == "__main__":
             sys.exit(1)
     if len(sys.argv) > 2 and sys.argv[1] == "--test-command":
         print(detect_test_command(sys.argv[2]))
+        raise SystemExit(0)
+    # `--stale-installs <dir>` prints one `<package dir>\t<missing package>` line
+    # per npm package whose node_modules no longer matches its lockfile.
+    if len(sys.argv) > 2 and sys.argv[1] == "--stale-installs":
+        for rel, missing in stale_installs(sys.argv[2]):
+            print(f"{rel}\t{missing}")
         raise SystemExit(0)
     # `--replan <growth_bytes> <max_replans>` is called by the build loop between
     # iterations. It decides for itself whether the plan has fallen behind, so

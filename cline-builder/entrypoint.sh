@@ -631,6 +631,36 @@ keep_gate_log() {
     echo ".cline_context/test_gate/$NAME"
 }
 
+# Install what the lockfiles say, as CI does with `npm ci`, wherever node_modules
+# has fallen behind. Nothing else in a build installs: a branch that merged its
+# base inherited every package the base added since, uninstalled, and the test
+# gate then failed suites on imports and handed them to the agent as code to fix
+# (veriform-ui PR #369: 26 suites could not import `d3-hierarchy`, 918/918 tests
+# passed). Run before each iteration and before the gate, because the agent can
+# merge mid-iteration; distill.py's check makes the up-to-date case free.
+# A failed install is reported, never fatal: the gate then shows what is missing.
+sync_dependencies() {
+    local WHEN=$1 STALE REL MISSING
+    STALE=$(python3 /app/distill.py --stale-installs /workspace 2>/dev/null) || return 0
+    [ -n "$STALE" ] || return 0
+    while IFS=$'\t' read -r REL MISSING; do
+        [ -n "$REL" ] || continue
+        echo "  📦 ${REL}: node_modules is behind package-lock.json (\`${MISSING}\` missing or another version); running npm ci (${WHEN})"
+        local LOG="/workspace/.cline_logs/npm_ci_$(echo "$REL" | tr '/.' '__')_${WHEN// /_}.txt"
+        set +e
+        timeout "$TEST_GATE_TIMEOUT" bash -c "cd /workspace/${REL} && npm ci --no-audit --no-fund" > "$LOG" 2>&1
+        local CI_EXIT=$?
+        set -e
+        if [ $CI_EXIT -eq 0 ]; then
+            report_event "📦 Installed \`${REL}\` dependencies with \`npm ci\` (${WHEN}): node_modules was behind package-lock.json (\`${MISSING}\`)."
+        else
+            echo "  ⚠ npm ci in ${REL} exited ${CI_EXIT}:"
+            tail -n 8 "$LOG" | sed 's/^/      /'
+            report_event "⚠️ \`npm ci\` in \`${REL}\` exited ${CI_EXIT} (${WHEN}); node_modules may still be missing \`${MISSING}\`. Log: \`.cline_logs/$(basename "$LOG")\`"
+        fi
+    done <<< "$STALE"
+}
+
 run_test_gate() {
     local ITERATION=$1
     local CMD
@@ -644,6 +674,8 @@ run_test_gate() {
         echo "    Completion is self-reported for this build."
         return 0
     fi
+
+    sync_dependencies "before the test gate, iteration ${ITERATION}"
 
     # The gate is CI's verdict, so it starts from CI's state. A build that
     # provides TEST_GATE_PREPARE (the ephemeral-services overrides do) resets
@@ -1268,6 +1300,9 @@ while [ $ITERATION -lt $MAX_ITERATIONS ] && [ "$BUILD_COMPLETE" = false ]; do
     if [ $SKELETON_EXIT -ne 0 ]; then
         echo "  ⚠ Skeleton refresh exited ${SKELETON_EXIT}; continuing with .clinerules as it stands."
     fi
+
+    # So the agent's own test runs see the dependencies CI would install.
+    sync_dependencies "start of iteration ${ITERATION}"
 
 # --- Build Phase ---
     echo "  🔧 Running Cline (Build mode)..."
