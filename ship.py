@@ -173,15 +173,18 @@ def _events_path(workspace: str, name: str = EVENTS_NAME) -> str:
     return os.path.join(os.path.abspath(workspace), CONTEXT_DIR, name)
 
 
-def record_event(workspace: str, text: str) -> None:
-    """Append one event. Never raises: a progress line must not cost a build."""
+def record_event(workspace: str, text: str, limit: int = 500) -> None:
+    """Append one event. Never raises: a progress line must not cost a build.
+
+    `limit` caps the text; a build's question to the user is allowed more than
+    a progress line, because a cut-off question cannot be answered."""
     if not workspace or not text:
         return
     try:
         path = _events_path(workspace)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "a", encoding="utf-8") as f:
-            f.write(json.dumps({"at": time.time(), "text": str(text)[:500]}) + "\n")
+            f.write(json.dumps({"at": time.time(), "text": str(text)[:limit]}) + "\n")
     except Exception as e:
         logger.warning(f"Could not record a build event: {e}")
 

@@ -1049,6 +1049,155 @@ cline auth \
 # like a model defect rather than a window defect.
 CLINE_ASSUMED_CTX=128000
 
+# A question Cline asks mid-phase goes to the conversation, not to a dead terminal.
+#
+# Cline's `ask_question` tool prints its options and then waits on the terminal
+# for "Choose 1-3 or type a custom answer:". This container has no one at that
+# terminal, Cline 3.0.68 has no non-interactive flag, and its hooks do not fire
+# (see docker-compose.yml), so there is no way to stop the tool being used. A
+# fix round that had finished its work - edits on disk, journeys green,
+# .build_complete written - ended its turn with ask_question instead of
+# attempt_completion and sat idle for 40 minutes until it was ended by hand. It
+# would have waited for the phase's whole --timeout, and with --timeout 0 for
+# ever.
+#
+# So each phase runs with a watchdog over its log. A prompt that has been the
+# last thing written for PROMPT_STALL_SECS is posted to the orchestrator, which
+# shows it in the build's conversation (and comments it on the Jira subtask in
+# a `!jira` run). `!answer <text>` there writes ANSWER_FILE; the watchdog types
+# it into Cline's prompt and Cline carries on as if someone had been at the
+# terminal. No answer within ANSWER_WAIT_SECS - or no orchestrator to ask -
+# ends Cline exactly as a timeout would: the work is on disk, the next phase
+# starts, and the question is copied to .build_issues.md so the next phase and
+# iteration can see what was asked. QUESTION_FILE marks a question as open; it
+# is how `!answer` knows a build is listening.
+PROMPT_STALL_SECS=${PROMPT_STALL_SECS:-90}
+ANSWER_WAIT_SECS=${ANSWER_WAIT_SECS:-900}
+MAX_QUESTIONS_PER_PHASE=${MAX_QUESTIONS_PER_PHASE:-3}
+UNANSWERABLE_PROMPT='type a custom answer'
+QUESTION_FILE=/workspace/.cline_context/.build_question
+ANSWER_FILE=/workspace/.cline_context/.build_answer
+
+kill_tree() {
+    local child
+    for child in $(ps -o pid= --ppid "$1" 2>/dev/null); do
+        kill_tree "$child"
+    done
+    kill -TERM "$1" 2>/dev/null || true
+}
+
+# The question as the agent put it: from its last "[follow-up]" line to the
+# prompt, without terminal escapes. The last 25 lines when there is no marker.
+extract_question() {
+    tail -c 6000 "$1" | sed 's/\x1b\[[0-9;?]*[A-Za-z]//g' | tr -d '\r' \
+        | grep -v '^[[:space:]]*$' \
+        | awk '/\[follow-up\]/ { n = 0 } { buf[n++] = $0 } END { s = (n > 25 ? n - 25 : 0); for (i = s; i < n; i++) print buf[i] }'
+}
+
+# Posts the question; true when the orchestrator took it (someone can answer).
+post_question() {
+    [ -n "${BUILD_CONTAINER:-}" ] || return 1
+    curl -sf -m 10 -X POST "${ORCHESTRATOR_URL}/internal/build/question" \
+        -H "Content-Type: application/json" \
+        --data "$(jq -cn --arg c "$BUILD_CONTAINER" --arg q "$1" \
+                    --argjson w "$ANSWER_WAIT_SECS" '{container: $c, question: $q, wait_secs: $w}')" \
+        > /dev/null 2>&1
+}
+
+# Waits for `!answer`; prints it and returns 0, or returns 1 at the deadline.
+wait_for_answer() {
+    local pid=$1 waited=0 poll=5
+    while [ "$waited" -lt "$ANSWER_WAIT_SECS" ] && kill -0 "$pid" 2>/dev/null; do
+        if [ -s "$ANSWER_FILE" ]; then
+            cat "$ANSWER_FILE"
+            rm -f "$ANSWER_FILE"
+            return 0
+        fi
+        sleep "$poll"
+        waited=$((waited + poll))
+    done
+    return 1
+}
+
+record_unanswered() {
+    {
+        echo ""
+        echo "## Unanswered question ($(basename "$1"))"
+        echo "The agent ended its turn with a question instead of attempt_completion, and no answer came. Decide, write the decision here, and finish. The question was:"
+        echo '```'
+        echo "$2"
+        echo '```'
+    } >> /workspace/.cline_context/.build_issues.md 2>/dev/null || true
+}
+
+watch_for_unanswerable_prompt() {
+    local pid=$1 log=$2 fifo=$3 size last=-1 still=0 poll=5 asked=0 question answer
+    while kill -0 "$pid" 2>/dev/null; do
+        sleep "$poll"
+        size=$(stat -c %s "$log" 2>/dev/null || echo 0)
+        if [ "$size" != "$last" ]; then
+            last=$size
+            still=0
+            continue
+        fi
+        still=$((still + poll))
+        [ "$still" -ge "$PROMPT_STALL_SECS" ] || continue
+        tail -c 4000 "$log" | sed 's/\x1b\[[0-9;?]*[A-Za-z]//g' \
+            | grep -q "$UNANSWERABLE_PROMPT" || continue
+
+        question=$(extract_question "$log")
+        asked=$((asked + 1))
+        rm -f "$ANSWER_FILE"
+        if [ "$asked" -le "$MAX_QUESTIONS_PER_PHASE" ] && post_question "$question"; then
+            printf '%s\n' "$question" > "$QUESTION_FILE"
+            echo ""
+            echo "  ❓ Cline is asking a question; posted to the conversation. Waiting up to $((ANSWER_WAIT_SECS / 60)) min for !answer..."
+            if answer=$(wait_for_answer "$pid"); then
+                rm -f "$QUESTION_FILE"
+                echo "  📨 Answer received; typing it into Cline: ${answer}"
+                # Enter is \r on a terminal; the pty turns it into whatever
+                # the prompt reads, in raw or line mode alike.
+                printf '%s\r' "$answer" > "$fifo"
+                report_event "📨 Answer passed to the build: ${answer}"
+                last=-1
+                still=0
+                continue
+            fi
+            rm -f "$QUESTION_FILE"
+            report_event "⏹ No answer within $((ANSWER_WAIT_SECS / 60)) min; ended that phase and carried on."
+        fi
+        echo ""
+        echo "  ⏹  Cline asked a question nobody answered; ending this phase."
+        record_unanswered "$log" "$question"
+        kill_tree "$pid"
+        return 0
+    done
+}
+
+# Runs one Cline phase under `script` (for its pty and log), with the watchdog.
+# $1 is the command string script runs; $2 the log. Returns Cline's exit status.
+run_cline_phase() {
+    local rc watcher keep fifo
+    # Cline's stdin is a FIFO this shell holds open, so the watchdog can type an
+    # answer into it. Held open read-write: nothing written means a read that
+    # waits, as the container's own open stdin did, never an EOF. (Reading EOF
+    # instead - a background job's default /dev/null - left an empty log.)
+    fifo=$(mktemp -u /tmp/cline_stdin.XXXXXX)
+    mkfifo "$fifo"
+    exec {keep}<>"$fifo"
+    script -q -e -f -c "$1" "$2" < "$fifo" &
+    local pid=$!
+    watch_for_unanswerable_prompt "$pid" "$2" "$fifo" &
+    watcher=$!
+    wait "$pid"
+    rc=$?
+    kill "$watcher" 2>/dev/null || true
+    wait "$watcher" 2>/dev/null || true
+    exec {keep}>&-
+    rm -f "$fifo" "$QUESTION_FILE"
+    return "$rc"
+}
+
 # Bring the build model up before Phase 2.
 #
 # Nothing else does. The llama.cpp server is started lazily by whoever first
@@ -1416,7 +1565,7 @@ ${BUILD_MSG}"
     touch "$REVIEW_MARKER"
     set +e
     export CLINE_MODEL CURRENT_TIMEOUT BUILD_MSG CLINE_MAX_RETRIES
-    script -q -e -c 'cline -v --auto-approve true \
+    run_cline_phase 'cline -v --auto-approve true \
         -P openai-compatible \
         -m "$CLINE_MODEL" \
         --timeout "$CURRENT_TIMEOUT" \
@@ -1517,7 +1666,7 @@ ${REVIEW_FILES}
         REVIEW_MSG=$(act_mode "$REVIEW_MSG")
         set +e
         export CLINE_MODEL REVIEW_MSG CLINE_MAX_RETRIES REVIEW_TIMEOUT REVIEW_THINKING_ARG
-        script -q -e -c 'cline -v --auto-approve true \
+        run_cline_phase 'cline -v --auto-approve true \
             -P openai-compatible \
             -m "$CLINE_MODEL" \
             $REVIEW_THINKING_ARG \
@@ -1545,7 +1694,7 @@ ${REVIEW_FILES}
     VERIFY_MSG=$(act_mode "$VERIFY_MSG")
     set +e
     export CLINE_MODEL VERIFY_MSG CLINE_MAX_RETRIES VERIFY_TIMEOUT
-    script -q -e -c 'cline -v --auto-approve true \
+    run_cline_phase 'cline -v --auto-approve true \
         -P openai-compatible \
         -m "$CLINE_MODEL" \
         --timeout "$VERIFY_TIMEOUT" \
@@ -1572,7 +1721,7 @@ ${REVIEW_FILES}
     SAFETY_MSG=$(act_mode "$SAFETY_MSG")
     set +e
     export CLINE_MODEL SAFETY_MSG CLINE_MAX_RETRIES SAFETY_TIMEOUT
-    script -q -e -c 'cline -v --auto-approve true \
+    run_cline_phase 'cline -v --auto-approve true \
         -P openai-compatible \
         -m "$CLINE_MODEL" \
         --timeout "$SAFETY_TIMEOUT" \
