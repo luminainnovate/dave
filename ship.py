@@ -497,6 +497,69 @@ def _design_title(workspace: str) -> tuple:
     return "", rel_doc
 
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_GATE_LOG_RE = re.compile(r"_iter(\d+)_exit(\d+)\.txt$")
+# Runner summary lines: vitest ("Test Files  3 passed (3)", "Tests  12 passed"),
+# jest ("Tests:  12 passed, 12 total"), pytest ("==== 12 passed in 1.2s ====").
+_GATE_SUMMARY_RE = re.compile(
+    r"^\s*(Test Files\s|Tests:?\s|Test Suites:\s|=+ .*\b(passed|failed)\b.* =+$)")
+_GATE_PASSED_EVENT_RE = re.compile(r"Test gate passed: `([^`]+)`")
+
+
+def _gate_verification(workspace: str, container: str) -> str:
+    """
+    The PR's "Verification" section, from the test gate's own records.
+
+    The build agent's account of what it verified is not used: it wrote README
+    entries claiming tests that did not exist and files it never changed, and
+    those shipped. What the gate ran is read instead: the command from its
+    "Test gate passed" event, and the runner's summary lines from the log the
+    builder keeps per container and iteration in .cline_context/test_gate/.
+    """
+    head = "**Verification** (from the test gate's logs, not the build agent):"
+    gate_dir = os.path.join(os.path.abspath(workspace or ""), CONTEXT_DIR, "test_gate")
+    logs = []
+    if container and os.path.isdir(gate_dir):
+        logs = sorted(n for n in os.listdir(gate_dir)
+                      if f"_{container}_" in n and _GATE_LOG_RE.search(n))
+    if not logs:
+        return "\n".join([head, "- No test gate log for this build: completion was "
+                                "self-reported by the build agent."])
+    name = logs[-1]  # names start with a UTC timestamp, so the last is the newest
+    iteration, exit_code = _GATE_LOG_RE.search(name).groups()
+    rel = f"{CONTEXT_DIR}/test_gate/{name}"
+    if exit_code != "0":
+        return "\n".join([head, f"- The test gate could not run (exit {exit_code}, "
+                                f"iteration {iteration}): completion was self-reported. "
+                                f"Log: `{rel}`"])
+
+    command = ""
+    try:
+        with open(os.path.join(os.path.abspath(workspace), CONTEXT_DIR, "build_events.jsonl"),
+                  encoding="utf-8", errors="replace") as f:
+            for line in f:
+                m = _GATE_PASSED_EVENT_RE.search(line)
+                if m:
+                    command = m.group(1)
+    except OSError:
+        pass
+
+    summary = []
+    try:
+        with open(os.path.join(gate_dir, name), encoding="utf-8", errors="replace") as f:
+            for line in f:
+                clean = _ANSI_RE.sub("", line).rstrip()
+                if _GATE_SUMMARY_RE.match(clean):
+                    summary.append(" ".join(clean.split()))
+    except OSError:
+        pass
+
+    ran = f"`{command}`" if command else "The test gate"
+    lines = [head, f"- {ran} passed on iteration {iteration}. Log: `{rel}`"]
+    lines += [f"  - {s}" for s in summary[-8:]]
+    return "\n".join(lines)
+
+
 def _commit_text(workspace: str, marker: dict, files: list) -> tuple:
     """(title, body) for the commit and the pull request."""
     design_title, rel_doc = _design_title(workspace)
@@ -509,6 +572,8 @@ def _commit_text(workspace: str, marker: dict, files: list) -> tuple:
         f"**Branch:** `{marker.get('branch')}` → `{marker.get('base')}`",
         "",
         _file_summary(files),
+        "",
+        _gate_verification(workspace, marker.get("container", "")),
     ])
     return title[:MAX_TITLE_CHARS], body
 
