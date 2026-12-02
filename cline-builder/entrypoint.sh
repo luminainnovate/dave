@@ -123,8 +123,26 @@ fi
 # architecture that !approve exists to reuse, so wiping them here would force a
 # regeneration with the approve directive as the design brief.
 DISTILL_RESUME="${DISTILL_RESUME:-}"
+
+# The completion marker lives at the workspace root and nowhere else. A file of
+# the same name anywhere else (written under .cline_context/ or Backend/ by an
+# agent, or left there by an earlier build) reads to the next verify step as
+# "already VERIFIED": it then skips writing the real one, and the iteration is
+# lost. `all` also removes the root marker.
+clear_completion_markers() {
+    find /workspace \( -name node_modules -o -name .git \) -prune -o \
+        -name .build_complete -type f ! -path /workspace/.build_complete -print 2>/dev/null \
+        | while IFS= read -r stray; do
+            echo "  🧹 Removed a stray completion marker: ${stray#/workspace/}"
+            rm -f "$stray"
+        done
+    if [ "${1:-}" = "all" ]; then
+        rm -f /workspace/.build_complete
+    fi
+}
+
 rm -f /workspace/.cline_logs/*.txt
-rm -f /workspace/.build_complete
+clear_completion_markers all
 case "$(echo "$DISTILL_RESUME" | tr '[:upper:]' '[:lower:]')" in
     1|true|yes)
         echo "🧹 Cleaning previous run logs (keeping reviewed distillation for resume)..."
@@ -524,7 +542,7 @@ echo "  ✓ .clinerules generated ($(wc -c < "$CLINERULES_PATH") bytes)"
 report_event "📐 Design pass done; building (up to ${MAX_ITERATIONS} iterations)."
 
 # Reset completion state in case this is a rebuild
-rm -f /workspace/.build_complete
+clear_completion_markers all
 
 # =============================================================================
 # GIT SAFETY NET (Component 7)
@@ -1448,6 +1466,7 @@ ${REVIEW_FILES}
 
     # --- Verification Phase ---
     echo "  🔍 Running Cline (Verification mode)..."
+    clear_completion_markers
     generate_session_state "$ITERATION" "verify"
 
     VERIFY_MSG="IMPORTANT: First read '.cline_context/.session_state.md' to understand what has been done so far. 
@@ -1456,7 +1475,7 @@ ${REVIEW_FILES}
     2) [QUALITY RECONCILIATION]: Read '.cline_context/quality_audit.md'. If current implementation has resolved any of these critiques, REMOVE them from the file.
     3) MUST DO: Create a 'README.md' file that clearly explains what the project is and EXACTLY how to run it. 
     4) Check if '.cline_context/.build_issues.md' already exists. If it does, READ it. Cross off or remove the issues that were fixed in this iteration.
-    5) If the app is 100% working, safe, and has a README, create a file named '.build_complete' in the root directory containing 'VERIFIED'.
+    5) If the app is 100% working, safe, and has a README, create the file '/workspace/.build_complete' containing 'VERIFIED'. That exact path is the only marker: a '.build_complete' anywhere else (Backend/, .cline_context/) is not it and does not count.
     6) CONTINUITY: Watch for '[STABILITY MONITOR]' markers in history. If a turn was cut off, do not re-read from the beginning; pick up exactly where you left off.
     7) Before testing, if a port is in use, YOU MUST ONLY use 'npx kill-port <portnumber>' to free it."
     VERIFY_MSG=$(act_mode "$VERIFY_MSG")
@@ -1479,7 +1498,7 @@ ${REVIEW_FILES}
     [STABILITY PROTOCOL]: Do not perform an exhaustive top-to-bottom audit of every file. Use 'searchFiles' (grep) to hunt for hazardous patterns like 'unsafe', 'shell', or hardcoded paths. Only deep-dive into the specific files and lines that flag these risks.
     1) Audit for: Input validation, Path traversal, Hardcoded secrets, Injection risks, Infinite loops, Missing error handling. 
     2) If you find critical issues, attempt to FIX THEM DIRECTLY in the code. 
-    3) If you fix them or the code is already safe, append 'SAFE' to the '.build_complete' file. 
+    3) If you fix them or the code is already safe, append 'SAFE' to '/workspace/.build_complete' (append, never overwrite). If that file does not exist, the verify step did not pass: do not create it, and do not write 'SAFE' anywhere else.
     4) CONTINUITY: Watch for '[STABILITY MONITOR]' markers in history. If a turn was cut off, do not re-read from the beginning; pick up exactly where you left off.
     5) Before testing, if a port is in use, YOU MUST ONLY use 'npx kill-port <portnumber>' to free it."
     SAFETY_MSG=$(act_mode "$SAFETY_MSG")

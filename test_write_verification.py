@@ -421,6 +421,65 @@ def test_compose_masks_the_developers_claude_directory():
 
 
 # ---------------------------------------------------------------------------
+# clear_completion_markers
+# ---------------------------------------------------------------------------
+
+def _run_clear(ws, arg=""):
+    src = open(ENTRYPOINT, encoding="utf-8").read()
+    fn = _extract(src, r"^clear_completion_markers\(\) \{", r"^\}").replace("/workspace", ws.root)
+    return subprocess.run(["bash", "-c", fn + f"\nclear_completion_markers {arg}"],
+                          capture_output=True, text=True)
+
+
+def test_stray_completion_markers_are_removed_and_the_root_one_kept():
+    # A stray VERIFIED+SAFE under .cline_context/ led a verify step to skip
+    # writing the root marker, and the iteration was lost.
+    ws = Workspace()
+    ws.write(".build_complete", "VERIFIED\n")
+    ws.write(".cline_context/.build_complete", "VERIFIED\nSAFE\n")
+    ws.write("Backend/.build_complete", "VERIFIED\n## Story 1.7\n")
+    ws.write("node_modules/pkg/.build_complete", "vendored\n")
+    r = _run_clear(ws)
+    check("exit 0", r.returncode == 0, r.stderr)
+    check("root marker kept", os.path.exists(ws.path(".build_complete")))
+    check(".cline_context stray removed",
+          not os.path.exists(ws.path(".cline_context/.build_complete")))
+    check("Backend stray removed", not os.path.exists(ws.path("Backend/.build_complete")))
+    check("node_modules left alone",
+          os.path.exists(ws.path("node_modules/pkg/.build_complete")))
+    check("each removal is reported",
+          "Backend/.build_complete" in r.stdout and ".cline_context/.build_complete" in r.stdout,
+          r.stdout)
+
+
+def test_clear_all_also_removes_the_root_marker():
+    ws = Workspace()
+    ws.write(".build_complete", "VERIFIED\nSAFE\n")
+    ws.write("Backend/.build_complete", "VERIFIED\n")
+    r = _run_clear(ws, "all")
+    check("exit 0", r.returncode == 0, r.stderr)
+    check("root marker removed", not os.path.exists(ws.path(".build_complete")))
+    check("stray removed", not os.path.exists(ws.path("Backend/.build_complete")))
+
+
+def test_clear_with_nothing_to_clear_succeeds():
+    ws = Workspace()
+    r = _run_clear(ws, "all")
+    check("exit 0 on an empty workspace", r.returncode == 0, r.stderr)
+    check("prints nothing", r.stdout == "", r.stdout)
+
+
+def test_verify_and_safety_prompts_name_the_root_marker():
+    src = open(ENTRYPOINT, encoding="utf-8").read()
+    check("verify names the exact path",
+          "create the file '/workspace/.build_complete' containing 'VERIFIED'" in src)
+    check("safety appends to the exact path",
+          "append 'SAFE' to '/workspace/.build_complete'" in src)
+    check("strays are cleared before verify",
+          re.search(r"Verification mode\)\.\.\.\"\n\s+clear_completion_markers\n", src) is not None)
+
+
+# ---------------------------------------------------------------------------
 # The operational policy
 # ---------------------------------------------------------------------------
 
