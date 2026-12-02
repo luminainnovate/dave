@@ -796,6 +796,32 @@ def test_merged_pr_for_matches_the_key_prefix_exactly():
     check("a longer key is not a match", missing == {}, missing)
 
 
+def test_merged_pr_for_finds_a_merge_the_search_index_has_not_caught_up_with():
+    # The listing has the merge; the search (GitHub's index, lagging) does not.
+    with FakeGh() as gh:
+        w = Workspace()
+        gh.script("pr list",
+                  [{"title": "ABC-24: Board asks first", "url": "u24", "mergeCommit": {"oid": "b" * 40}}],
+                  [])
+        found = ship.merged_pr_for(w.root, "ABC-24")
+        lists = [a for a in gh.argvs() if a[:2] == ["pr", "list"]]
+    check("found from the listing", found == {"url": "u24", "sha": "b" * 40}, found)
+    check("listed without a search first", lists and "--search" not in lists[0], lists)
+    check("no search needed", len(lists) == 1, lists)
+
+
+def test_merged_pr_for_searches_when_the_merge_is_older_than_the_listing():
+    with FakeGh() as gh:
+        w = Workspace()
+        gh.script("pr list",
+                  [{"title": "ABC-9: newer", "url": "u9", "mergeCommit": None}],
+                  [{"title": "ABC-2: old", "url": "u2", "mergeCommit": {"oid": "c" * 40}}])
+        found = ship.merged_pr_for(w.root, "ABC-2")
+        lists = [a for a in gh.argvs() if a[:2] == ["pr", "list"]]
+    check("found by the search", found == {"url": "u2", "sha": "c" * 40}, found)
+    check("the second call searched", len(lists) == 2 and "--search" in lists[1], lists)
+
+
 STALE = {"out": "", "err": "X Pull request o/r#1 is not mergeable: the head branch is not "
                          "up to date with the base branch.\n", "code": 1}
 
