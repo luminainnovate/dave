@@ -11,8 +11,10 @@
 // passes in CI, where the database is always new. KAN-142 and KAN-143 both
 // stopped this way on 2026-11-20 (leaked row created 18 min before the gate).
 //
-// WHAT: stop any test runner still going, then drop and recreate both
-// databases exactly as veriform-init.sql left them. The roles are cluster-wide
+// WHAT: stop any test runner still going, then drop and recreate the
+// databases exactly as veriform-init.sql left them: veriform_test and veriform
+// for the suites, and veriform_uitest for the browser journeys (TEST_GATE_E2E),
+// which CI also runs against a new database every time. The roles are cluster-wide
 // and survive, so only the per-database grants are repeated. `npm test`
 // re-applies the migrations itself (pretest-migrate), as it does in CI.
 
@@ -31,7 +33,7 @@ const base = "postgres://vif:vif@localhost:5432";
 
 const admin = new pg.Client({ connectionString: `${base}/postgres` });
 await admin.connect();
-for (const db of ["veriform_test", "veriform"]) {
+for (const db of ["veriform_test", "veriform", "veriform_uitest"]) {
   await admin.query(`DROP DATABASE IF EXISTS ${db} WITH (FORCE)`);
   await admin.query(`CREATE DATABASE ${db} OWNER vif`);
   await admin.query(`GRANT CREATE ON DATABASE ${db} TO veriform_owner`);
@@ -43,4 +45,4 @@ await test.connect();
 await test.query("GRANT CREATE, USAGE ON SCHEMA public TO veriform_owner");
 await test.end();
 
-console.log("veriform_test and veriform recreated empty for the test gate.");
+console.log("veriform_test, veriform and veriform_uitest recreated empty for the test gate.");

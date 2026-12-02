@@ -23,3 +23,8 @@ GRANT CREATE, USAGE ON SCHEMA public TO veriform_owner;
 -- of its own in isolation.yml.
 CREATE DATABASE veriform OWNER vif;
 GRANT CREATE ON DATABASE veriform TO veriform_owner;
+
+-- The browser journeys' database (TEST_GATE_E2E). The harness refuses to write to
+-- any database not named *_uitest; ui.yml creates it the same way.
+CREATE DATABASE veriform_uitest OWNER vif;
+GRANT CREATE ON DATABASE veriform_uitest TO veriform_owner;

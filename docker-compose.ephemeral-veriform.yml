@@ -95,6 +95,10 @@ services:
       - ./cline-builder/ephemeral/veriform-reset-db.mjs:/app/reset-test-db.mjs:ro
       # Formats the build's changed files before the gate's lint (see the file).
       - ./cline-builder/ephemeral/veriform-format-changed.sh:/app/format-changed.sh:ro
+      # The browser journeys CI's ui.yml runs, as the gate's last step (see the file).
+      - ./cline-builder/ephemeral/veriform-e2e.sh:/app/e2e-gate.sh:ro
+      # Playwright's browsers, kept between builds: one download per version.
+      - playwright-browsers:/ms-playwright
       # CI runs with no Backend/.env, and so does this build. The developer's
       # .env sits in the bind-mounted tree, and its loader fills every key not
       # already set: VAULT_ADDR sent `db:migrate` to a Vault the container cannot
@@ -115,6 +119,10 @@ services:
       # check were each first met after shipping, at the price of a fix round.
       - TEST_GATE_PRECHECK=npm run lint --silent && npm run typecheck --silent && npm --prefix Backend run typecheck --silent && npm --prefix Backend run check:route-tests --silent
       # As ci.yml states them: every connection, the same database.
+      # ui.yml's verify job, after the suites pass: harness checks, the UI-test
+      # stack, verify checks and `npm run e2e`. Exit 3 means the environment could
+      # not run them, which entrypoint.sh reports and skips rather than passes.
+      - TEST_GATE_E2E=bash /app/e2e-gate.sh
       - TEST_DATABASE_URL=postgres://vif:vif@localhost:5432/veriform_test
       - MIGRATION_DATABASE_URL=postgres://vif:vif@localhost:5432/veriform_test
       - DATABASE_URL=postgres://vif:vif@localhost:5432/veriform_test
@@ -127,3 +135,7 @@ services:
       - RLS_PROBE_PUBLIC_DATABASE_URL=postgres://veriform_public:build-throwaway@localhost:5432/veriform_test
       # REDIS_URL is deliberately absent - see the header. These entries
       # replace the base file's DATABASE_URL and TEST_DATABASE_URL by name.
+
+volumes:
+  # Playwright's browsers for the gate's browser journeys (TEST_GATE_E2E).
+  playwright-browsers:

@@ -20,6 +20,20 @@ RUN pip3 install --break-system-packages httpx
 # Install cline cli globally
 RUN npm install -g cline
 
+# Chromium's system libraries, for the browser journeys the test gate runs
+# (TEST_GATE_E2E - see cline-builder/ephemeral/veriform-e2e.sh). Only the OS
+# packages are baked in: the browser itself is fetched by the project's own
+# Playwright at gate time, so it always matches the version the project pins,
+# and is cached in PLAYWRIGHT_BROWSERS_PATH (a named volume in the ephemeral
+# compose file) so a version is downloaded once, not once per build. The
+# Playwright named here only supplies the dependency list; bump it when a
+# project's Playwright needs libraries this one did not install.
+ARG PLAYWRIGHT_DEPS_VERSION=1.64.1
+RUN npx -y "playwright@${PLAYWRIGHT_DEPS_VERSION}" install-deps chromium \
+    && rm -rf /var/lib/apt/lists/* /root/.npm
+RUN mkdir -p /ms-playwright && chmod 0777 /ms-playwright
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+
 # Writable HOME for an arbitrary unprivileged uid.
 #
 # The container ran as root purely by default, and every file it wrote into the
