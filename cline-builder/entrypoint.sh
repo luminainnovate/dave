@@ -141,52 +141,6 @@ clear_completion_markers() {
     fi
 }
 
-# Keep each installed package's node_modules in step with its committed
-# lockfile. The workspace is long-lived and nothing else reinstalls: a merge of
-# `main` that adds a dependency (veriform-ui PR #368 added d3-hierarchy) leaves
-# every import of it failing in the test gate, though CI, which runs `npm ci`,
-# passes. A package is synced when the sha256 of its package-lock.json differs
-# from the one stamped at its last sync, so an unchanged lockfile costs one hash.
-#
-# Only packages that already have a node_modules are touched (installing one
-# from nothing is not this function's call), the committed lockfile is restored
-# if npm rewrites it (npm prunes other platforms' optional packages, which then
-# shows up as a 500-line diff in the PR), and a failed install is reported and
-# never fatal: the build carries on with the node_modules it had.
-sync_dependencies() {
-    local lock dir label stamp want have saved out rc
-    for lock in /workspace/package-lock.json /workspace/*/package-lock.json; do
-        [ -f "$lock" ] || continue
-        dir=$(dirname "$lock")
-        [ -d "$dir/node_modules" ] || continue
-        label=${dir#/workspace}
-        label=${label#/}
-        label=${label:-.}
-        stamp="$dir/node_modules/.dave-lock-sha256"
-        want=$(sha256sum "$lock" | cut -d' ' -f1)
-        have=$(cat "$stamp" 2>/dev/null || true)
-        [ "$want" = "$have" ] && continue
-
-        echo "  📦 ${label}: package-lock.json changed since the last install; installing..."
-        saved=$(mktemp)
-        cp "$lock" "$saved"
-        rc=0
-        out=$(cd "$dir" && npm install --no-audit --no-fund --loglevel=error 2>&1) || rc=$?
-        if [ "$(sha256sum "$lock" | cut -d' ' -f1)" != "$want" ]; then
-            cp "$saved" "$lock"
-        fi
-        rm -f "$saved"
-        if [ "$rc" -eq 0 ]; then
-            echo "$want" > "$stamp"
-            report_event "📦 Dependencies installed in \`${label}\`: its package-lock.json changed."
-        else
-            echo "$out" | tail -5 | sed 's/^/      /'
-            report_event "⚠️ Could not install dependencies in \`${label}\` (npm exit ${rc}); the build continues with the node_modules it has."
-        fi
-    done
-    return 0
-}
-
 rm -f /workspace/.cline_logs/*.txt
 clear_completion_markers all
 case "$(echo "$DISTILL_RESUME" | tr '[:upper:]' '[:lower:]')" in
@@ -708,10 +662,6 @@ run_test_gate() {
         echo "    Completion is self-reported for this build."
         return 0
     fi
-
-    # CI installs from the lockfile; an agent that merged `main` this iteration
-    # may have brought in a dependency the workspace has never installed.
-    sync_dependencies
 
     # The gate is CI's verdict, so it starts from CI's state. A build that
     # provides TEST_GATE_PREPARE (the ephemeral-services overrides do) resets
@@ -1297,7 +1247,6 @@ while [ $ITERATION -lt $MAX_ITERATIONS ] && [ "$BUILD_COMPLETE" = false ]; do
     echo ""
     echo "─── Iteration ${ITERATION}/${MAX_ITERATIONS} ───"
     report_event "🔁 Iteration ${ITERATION}/${MAX_ITERATIONS} started."
-    sync_dependencies
 
     # Pre-flight size check
     if ! check_project_size; then
