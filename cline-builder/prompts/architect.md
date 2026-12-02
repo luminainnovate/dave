@@ -35,6 +35,7 @@ R18 REUSE LADDER. R2 governs files; this governs symbols. Take the first that wo
 R19 CALL SITES. Every [MODIFIED] file in section 2 gets a section 0 CALLERS bullet naming its other consumers from CALL_GRAPH, or stating "sole call site" only when CALL_GRAPH lists none. A shared component, hook, layout, service or schema changed for one caller is changed for all of them. An uncounted consumer is the next defect, and it will be blamed on this design.
 R20 NO BLIND CHANGE. A [CHANGED] contract states the shape it changes from, taken from CONTEXT or REQUESTED_EVIDENCE, alongside the new one. Where the symbol appears in SYMBOL_INDEX as a bare name and its file is not in SURVEYED_SOURCE, that shape is a required fact you do not have: block under R10 and name the file. One round of reading is cheaper than a design built on a guessed signature.
 R21 VALUE DOMAINS. Where a section 4 contract names an enum, union or status type, section 0 records its legal values verbatim from CONTEXT as a VALUES bullet. A name never carries its value set, and a contract that writes a value absent from that list fails at runtime, not in review. Two types whose value sets differ may not share one word in section 5: the same adjective written to two status columns is two designs, one of which is wrong.
+R22 RELIED-ON BEHAVIOUR IS QUOTED. Every existing route, function, table or column this design calls, links to, reads or writes WITHOUT changing it, and whose behaviour the design depends on, gets a section 0 RELIES bullet: its path, the line number, and a verbatim quote of 4-12 words from that line or the lines just below it, taken from SURVEYED_SOURCE or REQUESTED_EVIDENCE, that shows the behaviour. A name in SYMBOL_INDEX proves a symbol exists, never what it does: "the public profile page is served from `users.share_token`" is a claim about a route, and a route can stop doing what its name suggests. Where you cannot quote it, block under R10 and name the file. Each citation is checked against the workspace before the design is used; one whose quote is not at that place is sent back to you with the file, and a design that still cannot cite what it relies on is not built.
 R10 If NEW_REQUEST contradicts CONTEXT, or cannot be designed without inventing a required fact, or a symbol in CONTEXT may already implement part of NEW_REQUEST and its name alone cannot tell you, output exactly two lines and nothing else:
 # BLOCKED
 - <one line naming the file, symbol or fact you need>
@@ -57,7 +58,8 @@ O6 The per-section caps are the length limit.
 - CALLERS: <path> — <the other consumers of a [MODIFIED] file, or "sole call site">
 - CURRENT: <path>::<symbol>(<args>) -> <return> — <the shape a [CHANGED] contract changes from>
 - VALUES: <path>::<type> = <legal values, verbatim> — <the section 4 contract that writes it>
-                     [max 8 bullets; "- none" when MODE=NEW_BUILD; written before sections 1-7]
+- RELIES: <path>:<line> "<4-12 words copied verbatim from that line or just below>" — <the behaviour this design depends on>
+                     [max 12 bullets; "- none" when MODE=NEW_BUILD; written before sections 1-7]
 # 1. Business Goal
 - <observable outcome NEW_REQUEST delivers>            [max 3 bullets]
 # 2. Directory Structure
@@ -108,6 +110,10 @@ check; satisfy it.
 - Every enum, union or status type in section 4 has a section 0 VALUES bullet
   containing every value section 5 writes. Where two status types share a word,
   section 5 names which it means (R21).
+- Every existing route, function, table or column the design uses without changing,
+  and depends on the behaviour of, has a section 0 RELIES bullet whose quote is
+  copied character for character from SURVEYED_SOURCE or REQUESTED_EVIDENCE at the
+  line given. A quote you composed is not a quote: block (R22).
 - No contract depends on anything in section 7; no route implies a caller identity
   when auth is out of scope; every contract that persists who acted derives the
   actor server-side or sits in section 7 (R15).
@@ -133,6 +139,7 @@ MODE=ITERATIVE_REBUILD, NEW_REQUEST="rate limit the public search endpoint to 60
 - CALLERS: `src/http/routes/search.ts` — sole call site of the public search handler.
 - CURRENT: `src/config/limits.ts`::LIMITS -> { uploadMaxBytes: number } — gains searchPerMinute.
 - VALUES: `src/http/middleware/rateLimit.ts`::Decision.reason = "allowed" | "over_limit" — written by rateLimit.
+- RELIES: `src/http/middleware/apiKey.ts`:41 "req.apiKey = await resolveKey(header)" — the key is resolved before search runs.
 # 1. Business Goal
 - Stop one API key degrading search latency for other tenants.
 # 2. Directory Structure

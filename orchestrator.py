@@ -2384,10 +2384,22 @@ async def _orchestrate(request: Request):
             # load and a full re-run of the design pass.
             try:
                 with open(path, "r", encoding="utf-8") as f:
-                    unverified = UNVERIFIED_MARKER in f.read()
+                    reviewed = f.read()
             except Exception:
-                unverified = False
-            if unverified:
+                reviewed = ""
+            if UNCITED_MARKER in reviewed:
+                return _command_response(
+                    f"🛑 **Not approving a design built on unchecked claims.**\n\n"
+                    f"`{path}` relies on existing code that, checked against the "
+                    f"workspace, does not say what the design quotes. Building it "
+                    f"would ship a feature wired to behaviour that is not there.\n\n"
+                    f"- **Re-run:** `!architect` — it is shown the real files this time.\n"
+                    f"- **Override:** fix the RELIES bullets in section 0 and delete the "
+                    f"UNVERIFIED banner, then `!approve` again.\n"
+                    f"- **Read it first:** `!review`",
+                    is_streaming, is_native
+                )
+            if _is_unverified(reviewed):
                 return _command_response(
                     f"🛑 **Not approving an unverified diagnosis.**\n\n"
                     f"The reproduction in `{path}` never failed the way the diagnosis "
@@ -4111,7 +4123,7 @@ class _OrchestratorEngine(jira_runner.Engine):
         # `!architect` again, never `!approve` it.
         if DESIGN_ABORT_MARKER in document:
             return None, document
-        if not document or UNVERIFIED_MARKER in document:
+        if not document or _is_unverified(document):
             return None, final
         return document, final
 
@@ -4461,9 +4473,18 @@ DESIGN_REVIEW_DEATH_GRACE_SECS = 3
 DESIGN_PASSES = ("architect", "bugfix")
 DEFAULT_DESIGN_PASS = "architect"
 
-# distill.py's UNVERIFIED_MARKER. A bugfix document wearing it is a diagnosis of
-# something nothing was observed to do, so `!approve` refuses it.
-UNVERIFIED_MARKER = "## ⚠ UNVERIFIED — the declared reproduction did not fail as described"
+# distill.py's UNVERIFIED banners. A bugfix document wearing UNVERIFIED_MARKER is
+# a diagnosis of something nothing was observed to do; an architect document
+# wearing UNCITED_MARKER relies on code that, checked against the workspace, does
+# not say what the design quotes (architect.md R22). Every gate tests for the
+# shared prefix, so `!approve` and the Jira design gate refuse both.
+UNVERIFIED_PREFIX = "## ⚠ UNVERIFIED —"
+UNVERIFIED_MARKER = f"{UNVERIFIED_PREFIX} the declared reproduction did not fail as described"
+UNCITED_MARKER = f"{UNVERIFIED_PREFIX} the design relies on code that does not say what it claims"
+
+
+def _is_unverified(text: str) -> bool:
+    return UNVERIFIED_PREFIX in (text or "")
 
 _DESIGN_PASS_UI = {
     "architect": {
@@ -4775,7 +4796,13 @@ def _read_design_review(messages: list, pass_key: str) -> str:
             f"Run `!bugfix <symptom>` for each once this one is done.\n"
         )
 
-    if UNVERIFIED_MARKER in content:
+    if UNCITED_MARKER in content:
+        approve_line = (
+            f"- **`!approve` will refuse this.** The design relies on code that does "
+            f"not say what it quotes. Fix the RELIES bullets and delete the UNVERIFIED "
+            f"banner in `{path}` to override, or re-run `{ui['command']}`."
+        )
+    elif _is_unverified(content):
         # Say it before the document rather than after. The diagnosis below reads
         # exactly as confidently as a verified one; the only thing distinguishing
         # them is this banner, so it goes where it will be read first.
