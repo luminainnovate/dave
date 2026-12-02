@@ -1086,15 +1086,31 @@ def merged_pr_for(workspace: str, key: str) -> dict:
     Titles come from the Jira runner's ship_title(), so the key prefix is exact.
     Any gh failure answers {}, which costs a redundant build at worst, never a
     wrongly closed ticket.
+
+    The most recent merges are LISTED first and searched only after that. A
+    search answers from GitHub's search index, which can trail a merge by
+    minutes, and by much longer during an incident: on 2026-12-02 a pull
+    request merged five minutes earlier was at the top of the merged list and
+    absent from the search, so a resumed run took its subtask for unbuilt and
+    started designing it again. The pull request merged while a run was
+    stopped is the one a resume asks about, and it is always a recent one.
+    Search stays as the fallback for an older merge beyond the listed window.
     """
-    data, _ = _gh_json(os.path.abspath(workspace), "pr", "list", "--state", "merged",
-                       "--search", f'"{key}:" in:title', "--limit", "20",
-                       "--json", "title,url,mergeCommit")
-    for pr in data or []:
-        if (pr.get("title") or "").startswith(f"{key}:"):
-            return {"url": pr.get("url") or "",
-                    "sha": ((pr.get("mergeCommit") or {}).get("oid") or "")}
+    root = os.path.abspath(workspace)
+    for extra in ([], ["--search", f'"{key}:" in:title']):
+        data, _ = _gh_json(root, "pr", "list", "--state", "merged", *extra,
+                           "--limit", str(MERGED_PR_SCAN_LIMIT if not extra else 20),
+                           "--json", "title,url,mergeCommit")
+        for pr in data or []:
+            if (pr.get("title") or "").startswith(f"{key}:"):
+                return {"url": pr.get("url") or "",
+                        "sha": ((pr.get("mergeCommit") or {}).get("oid") or "")}
     return {}
+
+
+# How many of the most recent merged pull requests merged_pr_for() lists before
+# it falls back to search.
+MERGED_PR_SCAN_LIMIT = 100
 
 
 def _has_workflows(root: str) -> bool:
