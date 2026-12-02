@@ -2271,7 +2271,7 @@ async def _orchestrate(request: Request):
                                 "!bugfix", "!approve", "!review", "!restore",
                                 "!lock", "!unlock",
                                 "!write", "!readonly", "!undo", "!diff", "!pr",
-                                "!ship", "!jira"]
+                                "!ship", "!jira", "!answer"]
         is_maintenance_followup = False
         if is_background_task and len(messages) >= 3:
             prev_user_msg = messages[-3].get("content", "").lower() if messages[-3].get("role") == "user" else ""
@@ -2325,6 +2325,14 @@ async def _orchestrate(request: Request):
         elif "!general" in prompt_lower:
             expert_mode = "general"
             logger.info("Command: Switched to General Mode.")
+        elif prompt_lower.lstrip().startswith("!answer"):
+            project_dir = _get_bound_project_dir(messages)
+            if not project_dir:
+                return _command_response("⚠️ **No project bound.**", is_streaming, is_native)
+            rest = messages[-1].get("content", "").strip()[len("!answer"):].strip()
+            logger.info("Command: Answer to a build question.")
+            answer_msg = await asyncio.to_thread(_answer_build_question, project_dir, rest)
+            return _command_response(answer_msg, is_streaming, is_native)
         elif prompt_lower.lstrip().startswith("!jira"):
             rest = messages[-1].get("content", "").strip()[len("!jira"):].strip()
             logger.info(f"Command: Jira ({rest or 'status'}).")
@@ -3294,6 +3302,86 @@ async def internal_build_event(request: Request):
     except Exception as e:
         logger.warning(f"Could not record a build event: {e}")
         return JSONResponse(status_code=400, content={"error": str(e)})
+
+
+# The files a build's question and its answer travel through. They live in the
+# workspace, which the build sees as /workspace (entrypoint.sh's QUESTION_FILE
+# and ANSWER_FILE): the question file means a build is listening right now.
+BUILD_QUESTION_FILE = os.path.join(".cline_context", ".build_question")
+BUILD_ANSWER_FILE = os.path.join(".cline_context", ".build_answer")
+BUILD_QUESTION_MAX_CHARS = 3000
+
+
+def _question_event(question: str, wait_secs: int) -> str:
+    quoted = "\n".join(f"  > {line}" if line.strip() else "  >" for line in question.splitlines())
+    return (f"❓ **The build is asking a question.** Reply `!answer <option number or your words>` "
+            f"within {max(1, wait_secs // 60)} min, or it ends that phase and carries on:\n{quoted}")
+
+
+@app.post("/internal/build/question")
+async def internal_build_question(request: Request):
+    """
+    Cline, inside a build, stopped at an interactive question (entrypoint.sh's
+    watchdog). There is no one at the container's terminal, so the question is
+    put where someone is: the build's conversation, and - in a `!jira` run - a
+    comment on the subtask being built. `!answer` sends the reply back.
+
+    404 for an unknown container: the build then ends the phase at once instead
+    of waiting for an answer that has nowhere to come from.
+    """
+    try:
+        body = await request.json()
+        container = str(body.get("container", ""))
+        question = str(body.get("question", "")).strip()[:BUILD_QUESTION_MAX_CHARS]
+        wait_secs = int(body.get("wait_secs") or 900)
+        workspace = _build_workspaces.get(container)
+        if not workspace or not question:
+            return JSONResponse(status_code=404, content={"error": "unknown container"})
+        text = _question_event(question, wait_secs)
+        await asyncio.to_thread(ship.record_event, workspace, text, BUILD_QUESTION_MAX_CHARS + 400)
+        await _comment_question_on_jira(workspace, question, wait_secs)
+        return JSONResponse(content={"status": "ok"})
+    except Exception as e:
+        logger.warning(f"Could not post a build question: {e}")
+        return JSONResponse(status_code=400, content={"error": str(e)})
+
+
+async def _comment_question_on_jira(workspace: str, question: str, wait_secs: int) -> None:
+    """In a `!jira` run on this workspace, the question also goes on the subtask."""
+    if not (_jira_running() and _jira_run is not None):
+        return
+    run_workspace = getattr(_jira_run.engine, "workspace", "") or ""
+    if not run_workspace or os.path.realpath(run_workspace) != os.path.realpath(workspace):
+        return
+    key = (_jira_run.state or {}).get("current")
+    if not key:
+        return
+    try:
+        await asyncio.to_thread(
+            _jira_run.jira.comment, key,
+            f"❓ Agent DAVE's build is asking a question. Answer in the DAVE conversation with "
+            f"!answer <option number or your words> within {max(1, wait_secs // 60)} min, "
+            f"or the build ends that phase and carries on.\n\n{question}")
+    except Exception as e:  # noqa: BLE001 - the conversation already has it
+        logger.warning(f"Could not comment the build question on {key}: {e}")
+
+
+def _answer_build_question(project_dir: str, answer: str) -> str:
+    """`!answer <text>`: hand the reply to the build that is waiting for it."""
+    answer = " ".join(answer.split())
+    if not answer:
+        return "⚠️ **Nothing to send.** Use `!answer <option number or your words>`."
+    question_path = os.path.join(project_dir, BUILD_QUESTION_FILE)
+    if not os.path.exists(question_path):
+        return ("ℹ️ **No build is waiting for an answer.** Either nothing asked, or the "
+                "wait ran out and the build carried on without one.")
+    answer_path = os.path.join(project_dir, BUILD_ANSWER_FILE)
+    tmp = answer_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(answer)
+    os.replace(tmp, answer_path)
+    ship.record_event(project_dir, f"📨 You answered: {answer}")
+    return f"📨 **Sent to the build:** {answer}\n\nIt types it into Cline's prompt within a few seconds."
 
 
 @app.post("/internal/model/unload")
