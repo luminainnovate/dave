@@ -82,7 +82,7 @@ def design(*relies):
                       "# 2. Directory Structure", "src/x.ts [MODIFIED]"]) + "\n"
 
 
-TRUE_CITE = ('- RELIES: `Backend/src/routes/public-profile.ts`:7 '
+TRUE_CITE = ('- RELIES: `Backend/src/routes/public-profile.ts`:8 '
              '"select() .from(shares) .where(and(eq(shares.token, token.data)" '
              '— /p/:token resolves a live link share, not users.share_token.')
 FALSE_CITE = ('- RELIES: `Backend/src/routes/public-profile.ts`:4 '
@@ -99,7 +99,7 @@ def test_parse_reads_path_line_quote_and_claim():
     check("one RELIES bullet found", len(rs) == 1, rs)
     r = rs[0]
     check("path", r.path == "Backend/src/routes/public-profile.ts", r)
-    check("line", r.line == 7, r)
+    check("line", r.line == 8, r)
     check("quote", r.quote.startswith("select() .from(shares)"), r)
     check("claim", r.claim.startswith("/p/:token resolves"), r)
     plain = d.parse_reliances('- RELIES: src/a.ts:3 "const x = load(id) from cache" - x loads')
@@ -120,21 +120,36 @@ def test_the_kan_bug_is_caught_a_quote_the_file_does_not_contain():
     check("says the text is not in the file", "not in the file" in reason, reason)
 
 
-def test_a_real_quote_cited_at_the_wrong_line_is_sent_back():
+def test_a_real_quote_at_the_wrong_line_passes_and_the_line_is_corrected():
+    # Live case: a design quoted the toast text correctly and cited line 104; it
+    # is on line 44. The source the architect sees carries no line numbers, so
+    # refusing it cost three architect calls and a design attempt.
     ws = Workspace()
-    # The quote is on line 41; citing line 2 puts it far outside the window.
-    ws.write("big.ts", "\n" * 40 + "if (!share) throw notFound(); // guard\n")
-    far = d.Reliance("big.ts", 2, "if (!share) throw notFound();", "")
-    reason = d.check_reliance(ws.root, far)
-    check("in the file, but not at that line", "not at line 2" in reason, reason)
+    ws.write("big.ts", "\n" * 43 + "send ? `Moved to ${stageLabel(next)} and emailed` : x,\n" + "\n" * 80)
+    r = d.Reliance("big.ts", 104, "Moved to ${stageLabel(next)} and emailed", "")
+    check("passes", d.check_reliance(ws.root, r) == "", d.check_reliance(ws.root, r))
+    doc = design('- RELIES: `big.ts`:104 "Moved to ${stageLabel(next)} and emailed" — toast exists.')
+    fixed = d.correct_reliance_lines(ws.root, doc)
+    check("line rewritten to 44", '`big.ts`:44 "Moved to' in fixed, fixed)
+    check("nothing else changed", fixed.replace(":44 ", ":104 ") == doc)
+    check("a correct line is left alone", d.correct_reliance_lines(ws.root, design(TRUE_CITE))
+          == design(TRUE_CITE))
 
 
-def test_missing_file_past_the_end_and_too_short_quotes_fail():
+def test_locate_quote_finds_a_quote_spanning_lines():
+    lines = ["a", "    .select()", "    .from(shares)", "    .where(eq(shares.token, t))", "b"]
+    got = d.locate_quote(lines, ".select() .from(shares) .where(eq")
+    check("starts on line 2", got == 2, got)
+    check("absent is None", d.locate_quote(lines, "users.shareToken eq token data") is None)
+
+
+def test_missing_file_absent_and_too_short_quotes_fail():
     ws = Workspace()
     check("no such file", "no such file" in d.check_reliance(
         ws.root, d.Reliance("nope.ts", 1, "a b c d e", "")))
-    check("line past the end", "does not exist" in d.check_reliance(
-        ws.root, d.Reliance("Backend/src/routes/public-profile.ts", 999, "a b c d e", "")))
+    check("absent quote at a line past the end", "not in the file" in d.check_reliance(
+        ws.root, d.Reliance("Backend/src/routes/public-profile.ts", 999,
+                            "users shareToken eq token", "")))
     check("a two-word quote proves nothing", "fewer than" in d.check_reliance(
         ws.root, d.Reliance("Backend/src/routes/public-profile.ts", 6, "from(shares)", "")))
 
@@ -256,8 +271,10 @@ def test_architect_prompt_carries_r22():
     text = open(ARCHITECT_PROMPT, encoding="utf-8").read()
     check("R22 present", "R22 RELIED-ON BEHAVIOUR IS QUOTED." in text)
     check("template bullet",
-          '- RELIES: <path>:<line> "<4-12 words copied verbatim' in text)
-    check("self-check", "A quote you composed is not a quote: block (R22)." in text)
+          '- RELIES: <path>:<line> "<4-12 words copied verbatim from that file>"' in text)
+    check("the line is an estimate; the quote is checked",
+          "it is corrected for you" in text and "the line only says where to look" in text)
+    check("self-check", "quote you composed is not a quote: block (R22)." in text)
     example = d.parse_reliances(text[text.index("<example>"):])
     check("the example's RELIES bullet parses", len(example) == 1, example)
     check("section 0 cap raised for RELIES", "[max 12 bullets;" in text)
