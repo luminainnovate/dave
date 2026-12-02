@@ -2509,6 +2509,183 @@ def mark_unverified(document: str, attempts: int) -> str:
     )
 
 
+# --- Relied-on behaviour (architect.md R22) -----------------------------------
+#
+# A design is built on existing code it does not change, and a 27B pass will
+# state how that code behaves from a name alone. One design linked a recruiter
+# to `/p/{users.share_token}`; that route had looked tokens up in `shares` for
+# months, every gate passed, and the link 404'd in production. The prompt now
+# makes the design quote the line it relies on; this checks the quote is there.
+# Deterministic, like the survey check: a model saying a file says something is
+# not evidence that it does.
+#
+# Every UNVERIFIED banner starts with UNVERIFIED_PREFIX, and every gate tests for
+# the prefix, so a design refused here is refused wherever a diagnosis is.
+UNVERIFIED_PREFIX = "## ⚠ UNVERIFIED —"
+UNCITED_MARKER = f"{UNVERIFIED_PREFIX} the design relies on code that does not say what it claims"
+RELIANCE_WINDOW_LINES = 15     # the quote may sit this far below the cited line
+RELIANCE_MIN_QUOTE_WORDS = 4   # identifiers; below this a quote matches almost anything
+RELIANCE_ROUNDS = 2            # re-runs with the cited files attached
+RELIANCE_EVIDENCE_CHARS = 24000
+
+Reliance = collections.namedtuple("Reliance", ("path", "line", "quote", "claim"))
+
+# `- RELIES: `path`:41 "quote" — claim`, with the backticks and the dash optional.
+_RELIES_RE = re.compile(
+    r"^\s*-\s*RELIES:\s*`?([^`\s:]+)`?:(\d+)\s+[\"“](.+?)[\"”]\s*(?:[—–-]+\s*(.*))?$")
+
+
+def is_unverified(text: str) -> bool:
+    """True for a document wearing any UNVERIFIED banner: a gate must not use it."""
+    return UNVERIFIED_PREFIX in (text or "")
+
+
+def parse_reliances(document: str) -> list:
+    """The RELIES bullets of a design document, in order."""
+    out = []
+    for line in (document or "").splitlines():
+        m = _RELIES_RE.match(line)
+        if m:
+            out.append(Reliance(_rel_path(m.group(1)), int(m.group(2)),
+                                m.group(3).strip(), (m.group(4) or "").strip()))
+    return out
+
+
+def _normalise_quote(text: str) -> str:
+    """Whitespace and quote style folded, case kept: code is case-sensitive."""
+    text = text.replace("“", '"').replace("”", '"').replace("‘", "'").replace("’", "'")
+    return " ".join(text.split())
+
+
+def check_reliance(project_dir: str, reliance: "Reliance") -> str:
+    """
+    "" when the cited quote is in that file at (or just below) that line,
+    otherwise why not, in a sentence the architect can act on.
+    """
+    # Counted as identifiers, not spaces: `where(eq(users.shareToken, token.data))`
+    # is one whitespace word and six identifiers, and it is a perfectly good quote.
+    if len(re.findall(r"\w+", reliance.quote)) < RELIANCE_MIN_QUOTE_WORDS:
+        return (f"the quote has fewer than {RELIANCE_MIN_QUOTE_WORDS} words, which "
+                f"proves nothing; copy the line that shows the behaviour")
+    full = os.path.join(project_dir, reliance.path)
+    if not os.path.isfile(full):
+        return "there is no such file in the workspace"
+    try:
+        with open(full, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return "the file could not be read"
+    if reliance.line < 1 or reliance.line > len(lines):
+        return f"the file has {len(lines)} lines, so line {reliance.line} does not exist"
+    start = max(0, reliance.line - 1 - 2)
+    end = min(len(lines), reliance.line - 1 + RELIANCE_WINDOW_LINES)
+    region = _normalise_quote(" ".join(lines[start:end]))
+    if _normalise_quote(reliance.quote) in region:
+        return ""
+    anywhere = _normalise_quote(" ".join(lines))
+    if _normalise_quote(reliance.quote) in anywhere:
+        return (f"the quote is in the file but not at line {reliance.line}; cite the "
+                f"line it is on")
+    return (f"the quoted text is not in the file. Read what lines "
+            f"{start + 1}-{end} actually do before relying on them")
+
+
+def failed_reliances(project_dir: str, document: str) -> list:
+    """[(Reliance, reason)] for every citation that does not check out."""
+    out = []
+    for r in parse_reliances(document):
+        reason = check_reliance(project_dir, r)
+        if reason:
+            out.append((r, reason))
+    return out
+
+
+def _render_reliance_failures(failures: list) -> str:
+    return "\n".join(f"- `{r.path}`:{r.line} \"{r.quote}\" — {reason}"
+                     for r, reason in failures)
+
+
+def mark_uncited(document: str, failures: list, rounds: int) -> str:
+    """Prepend the banner every design gate refuses, naming each failed citation."""
+    return (
+        f"{UNCITED_MARKER}\n\n"
+        f"This design relies on existing code that, checked against the workspace "
+        f"after {rounds} correction round(s), does not say what the design quotes:\n\n"
+        f"{_render_reliance_failures(failures)}\n\n"
+        f"- If the design is right, fix those section 0 RELIES bullets by hand, delete "
+        f"this banner, and run `!approve`.\n"
+        f"- Otherwise re-run `!architect`: the behaviour it assumed may not exist.\n"
+        f"- `!approve` refuses while this banner is present.\n\n"
+        f"---\n\n{document}"
+    )
+
+
+def verify_design_reliance(client, model_config, prompt: str, target_content: str,
+                           prior_context: str, result: str,
+                           project_dir: str = "/workspace",
+                           rounds: int = RELIANCE_ROUNDS) -> str:
+    """
+    Check every RELIES citation; re-run the pass with the cited files and the
+    reasons attached while any fail, up to `rounds` times; banner what remains.
+
+    A blocked result is returned untouched: the blocker loop owns that.
+    """
+    if not result or detect_blockers(result) or is_unverified(result):
+        return result
+    failures = failed_reliances(project_dir, result)
+    if not failures:
+        cited = len(parse_reliances(result))
+        if cited:
+            print(f"  ✓ {cited} relied-on citation(s) checked against the workspace.",
+                  flush=True)
+        return result
+
+    for round_no in range(1, rounds + 1):
+        print(f"  🔎 {len(failures)} relied-on citation(s) do not check out "
+              f"(round {round_no}/{rounds}):", flush=True)
+        for r, reason in failures:
+            print(f"     · {r.path}:{r.line} — {reason}", flush=True)
+        paths = list(dict.fromkeys(r.path for r, _ in failures))
+        present = [p for p in paths if os.path.isfile(os.path.join(project_dir, p))]
+        absent = [p for p in paths if p not in present]
+        evidence = read_evidence(
+            project_dir, present, RELIANCE_EVIDENCE_CHARS, absent,
+            line_hints={r.path: (max(1, r.line - 40), r.line + 40) for r, _ in failures},
+        ).text
+        addendum = (
+            "\n\n<RELIANCE_CHECK>\n"
+            "Your previous design relied on existing code through these RELIES "
+            "citations, and each was checked against the workspace and FAILED:\n"
+            f"{_render_reliance_failures(failures)}\n"
+            "The files are below. Redesign: quote what the code actually says, at the "
+            "line it is on, and if it does not do what you assumed, design around what "
+            "it does (R22).\n"
+            "</RELIANCE_CHECK>\n" + evidence
+        )
+        update_status(f"Checking relied-on code (round {round_no})")
+        try:
+            candidate = call_llm(client, model_config, prompt,
+                                 target_content + addendum, prior_context)
+        except (BudgetInfeasible, ExtractionFailed) as e:
+            print(f"  ⚠ Re-run failed ({e}); keeping the previous design.", flush=True)
+            break
+        if not candidate.strip() or detect_blockers(candidate):
+            # A block or an empty answer is not a corrected design; the evidence
+            # did not help, and the last design is still the one to report.
+            print("  ⚠ The re-run did not produce a design; keeping the previous one.",
+                  flush=True)
+            break
+        result = candidate
+        failures = failed_reliances(project_dir, result)
+        if not failures:
+            print(f"  ✓ Relied-on citations check out after round {round_no}.", flush=True)
+            return result
+
+    print(f"  ❌ {len(failures)} relied-on citation(s) still do not check out; marking "
+          f"the design UNVERIFIED.", flush=True)
+    return mark_uncited(result, failures, rounds)
+
+
 def _resolve_model_config(model_entry, default_host: str = None,
                           pass_key: str = None) -> dict:
     """
@@ -3028,12 +3205,13 @@ def load_saved_pass(pass_key: str):
               flush=True)
         return None
 
-    if UNVERIFIED_MARKER in content:
-        # A diagnosis whose reproduction never failed. Re-running is the right
+    if is_unverified(content):
+        # A diagnosis whose reproduction never failed, or a design citing code
+        # that does not say what it claims (UNCITED_MARKER). Re-running is the right
         # answer rather than reusing it: the workspace may have changed, and the
         # verification loop gets another go at proving it. Deleting the banner by
         # hand is the documented way to say "I checked this myself".
-        print(f"  ⚠ {path} holds an unverified diagnosis; re-running the pass.",
+        print(f"  ⚠ {path} holds an UNVERIFIED result; re-running the pass.",
               flush=True)
         return None
 
@@ -5940,6 +6118,15 @@ def run_distillation():
                 target_content, prior_context, symbol_skeleton, result,
             )
 
+            if pass_key == "architect":
+                # Every existing behaviour the design leans on is quoted (R22);
+                # check each quote is really there before anything is built on it.
+                result = verify_design_reliance(
+                    client, model_config, prompt, target_content, prior_context, result,
+                    rounds=int(config.get("limits", {}).get(
+                        "architect_reliance_rounds", RELIANCE_ROUNDS)),
+                )
+
             if pass_key == "bugfix":
                 limits = config.get("limits", {})
                 result, verified = verify_bugfix_reproduction(
@@ -6024,6 +6211,15 @@ def run_distillation():
     # the second is worse than building the first, because it looks like a plan.
     # The review gate above returns before this, so the document is still shown in
     # chat - this only stops a full run turning it into code.
+    if is_unverified(results.get("architect", "")):
+        update_status("Aborted: the design relies on code that does not say what it claims.")
+        print("\n  ❌ The design's relied-on citations do not check out.", flush=True)
+        print("  ↳ Aborting before .clinerules is written; nothing was overwritten.",
+              flush=True)
+        print(f"  ↳ Review {_intermediate_path('architect')}. Fix its RELIES bullets and "
+              f"delete the banner to approve it anyway, or re-run !architect.", flush=True)
+        raise SystemExit(5)
+
     if UNVERIFIED_MARKER in results.get("bugfix", ""):
         update_status("Aborted: the bug was never reproduced.")
         print("\n  ❌ The declared reproduction never failed as diagnosed.", flush=True)
@@ -6538,6 +6734,13 @@ def run_replan(growth_threshold: int, max_replans: int) -> int:
             if not result.strip():
                 return abandon(f"Re-planned {pass_key} came back empty; discarding "
                                f"the revision and keeping the existing plan.")
+            if pass_key == "architect":
+                result = verify_design_reliance(client, model_config, prompt, payload,
+                                                prior_context, result)
+                if is_unverified(result):
+                    return abandon("Re-planned architect relies on code that does not "
+                                   "say what it claims; discarding the revision and "
+                                   "keeping the existing plan.")
 
             results[pass_key] = result
             revised.append(pass_key)
