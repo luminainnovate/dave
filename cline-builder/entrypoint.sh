@@ -123,8 +123,72 @@ fi
 # architecture that !approve exists to reuse, so wiping them here would force a
 # regeneration with the approve directive as the design brief.
 DISTILL_RESUME="${DISTILL_RESUME:-}"
+
+# The completion marker lives at the workspace root and nowhere else. A file of
+# the same name anywhere else (written under .cline_context/ or Backend/ by an
+# agent, or left there by an earlier build) reads to the next verify step as
+# "already VERIFIED": it then skips writing the real one, and the iteration is
+# lost. `all` also removes the root marker.
+clear_completion_markers() {
+    find /workspace \( -name node_modules -o -name .git \) -prune -o \
+        -name .build_complete -type f ! -path /workspace/.build_complete -print 2>/dev/null \
+        | while IFS= read -r stray; do
+            echo "  🧹 Removed a stray completion marker: ${stray#/workspace/}"
+            rm -f "$stray"
+        done
+    if [ "${1:-}" = "all" ]; then
+        rm -f /workspace/.build_complete
+    fi
+}
+
+# Keep each installed package's node_modules in step with its committed
+# lockfile. The workspace is long-lived and nothing else reinstalls: a merge of
+# `main` that adds a dependency (veriform-ui PR #368 added d3-hierarchy) leaves
+# every import of it failing in the test gate, though CI, which runs `npm ci`,
+# passes. A package is synced when the sha256 of its package-lock.json differs
+# from the one stamped at its last sync, so an unchanged lockfile costs one hash.
+#
+# Only packages that already have a node_modules are touched (installing one
+# from nothing is not this function's call), the committed lockfile is restored
+# if npm rewrites it (npm prunes other platforms' optional packages, which then
+# shows up as a 500-line diff in the PR), and a failed install is reported and
+# never fatal: the build carries on with the node_modules it had.
+sync_dependencies() {
+    local lock dir label stamp want have saved out rc
+    for lock in /workspace/package-lock.json /workspace/*/package-lock.json; do
+        [ -f "$lock" ] || continue
+        dir=$(dirname "$lock")
+        [ -d "$dir/node_modules" ] || continue
+        label=${dir#/workspace}
+        label=${label#/}
+        label=${label:-.}
+        stamp="$dir/node_modules/.dave-lock-sha256"
+        want=$(sha256sum "$lock" | cut -d' ' -f1)
+        have=$(cat "$stamp" 2>/dev/null || true)
+        [ "$want" = "$have" ] && continue
+
+        echo "  📦 ${label}: package-lock.json changed since the last install; installing..."
+        saved=$(mktemp)
+        cp "$lock" "$saved"
+        rc=0
+        out=$(cd "$dir" && npm install --no-audit --no-fund --loglevel=error 2>&1) || rc=$?
+        if [ "$(sha256sum "$lock" | cut -d' ' -f1)" != "$want" ]; then
+            cp "$saved" "$lock"
+        fi
+        rm -f "$saved"
+        if [ "$rc" -eq 0 ]; then
+            echo "$want" > "$stamp"
+            report_event "📦 Dependencies installed in \`${label}\`: its package-lock.json changed."
+        else
+            echo "$out" | tail -5 | sed 's/^/      /'
+            report_event "⚠️ Could not install dependencies in \`${label}\` (npm exit ${rc}); the build continues with the node_modules it has."
+        fi
+    done
+    return 0
+}
+
 rm -f /workspace/.cline_logs/*.txt
-rm -f /workspace/.build_complete
+clear_completion_markers all
 case "$(echo "$DISTILL_RESUME" | tr '[:upper:]' '[:lower:]')" in
     1|true|yes)
         echo "🧹 Cleaning previous run logs (keeping reviewed distillation for resume)..."
@@ -524,7 +588,7 @@ echo "  ✓ .clinerules generated ($(wc -c < "$CLINERULES_PATH") bytes)"
 report_event "📐 Design pass done; building (up to ${MAX_ITERATIONS} iterations)."
 
 # Reset completion state in case this is a rebuild
-rm -f /workspace/.build_complete
+clear_completion_markers all
 
 # =============================================================================
 # GIT SAFETY NET (Component 7)
@@ -644,6 +708,10 @@ run_test_gate() {
         echo "    Completion is self-reported for this build."
         return 0
     fi
+
+    # CI installs from the lockfile; an agent that merged `main` this iteration
+    # may have brought in a dependency the workspace has never installed.
+    sync_dependencies
 
     # The gate is CI's verdict, so it starts from CI's state. A build that
     # provides TEST_GATE_PREPARE (the ephemeral-services overrides do) resets
@@ -1229,6 +1297,7 @@ while [ $ITERATION -lt $MAX_ITERATIONS ] && [ "$BUILD_COMPLETE" = false ]; do
     echo ""
     echo "─── Iteration ${ITERATION}/${MAX_ITERATIONS} ───"
     report_event "🔁 Iteration ${ITERATION}/${MAX_ITERATIONS} started."
+    sync_dependencies
 
     # Pre-flight size check
     if ! check_project_size; then
@@ -1413,6 +1482,7 @@ ${REVIEW_FILES}
 
     # --- Verification Phase ---
     echo "  🔍 Running Cline (Verification mode)..."
+    clear_completion_markers
     generate_session_state "$ITERATION" "verify"
 
     VERIFY_MSG="IMPORTANT: First read '.cline_context/.session_state.md' to understand what has been done so far. 
@@ -1421,7 +1491,7 @@ ${REVIEW_FILES}
     2) [QUALITY RECONCILIATION]: Read '.cline_context/quality_audit.md'. If current implementation has resolved any of these critiques, REMOVE them from the file.
     3) MUST DO: Create a 'README.md' file that clearly explains what the project is and EXACTLY how to run it. 
     4) Check if '.cline_context/.build_issues.md' already exists. If it does, READ it. Cross off or remove the issues that were fixed in this iteration.
-    5) If the app is 100% working, safe, and has a README, create a file named '.build_complete' in the root directory containing 'VERIFIED'.
+    5) If the app is 100% working, safe, and has a README, create the file '/workspace/.build_complete' containing 'VERIFIED'. That exact path is the only marker: a '.build_complete' anywhere else (Backend/, .cline_context/) is not it and does not count.
     6) CONTINUITY: Watch for '[STABILITY MONITOR]' markers in history. If a turn was cut off, do not re-read from the beginning; pick up exactly where you left off.
     7) Before testing, if a port is in use, YOU MUST ONLY use 'npx kill-port <portnumber>' to free it."
     VERIFY_MSG=$(act_mode "$VERIFY_MSG")
@@ -1444,7 +1514,7 @@ ${REVIEW_FILES}
     [STABILITY PROTOCOL]: Do not perform an exhaustive top-to-bottom audit of every file. Use 'searchFiles' (grep) to hunt for hazardous patterns like 'unsafe', 'shell', or hardcoded paths. Only deep-dive into the specific files and lines that flag these risks.
     1) Audit for: Input validation, Path traversal, Hardcoded secrets, Injection risks, Infinite loops, Missing error handling. 
     2) If you find critical issues, attempt to FIX THEM DIRECTLY in the code. 
-    3) If you fix them or the code is already safe, append 'SAFE' to the '.build_complete' file. 
+    3) If you fix them or the code is already safe, append 'SAFE' to '/workspace/.build_complete' (append, never overwrite). If that file does not exist, the verify step did not pass: do not create it, and do not write 'SAFE' anywhere else.
     4) CONTINUITY: Watch for '[STABILITY MONITOR]' markers in history. If a turn was cut off, do not re-read from the beginning; pick up exactly where you left off.
     5) Before testing, if a port is in use, YOU MUST ONLY use 'npx kill-port <portnumber>' to free it."
     SAFETY_MSG=$(act_mode "$SAFETY_MSG")

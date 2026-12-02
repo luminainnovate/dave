@@ -108,8 +108,12 @@ services:
     environment:
       - BUILDER_ENV_FILE=/app/builder_env.md
       - TEST_GATE_PREPARE=node /app/reset-test-db.mjs; bash /app/format-changed.sh
-      # CI's test.yml runs `npm run lint` before the suite; so does the gate.
-      - TEST_GATE_PRECHECK=npm run lint --silent
+      # The static steps CI runs before any suite, in CI's order: test.yml's
+      # lint, ui.yml's root typecheck, and ci.yml's backend typecheck and
+      # "every route has a test". None needs a database or a service. Before
+      # these were here the gate ran lint alone, and CI's typecheck and route
+      # check were each first met after shipping, at the price of a fix round.
+      - TEST_GATE_PRECHECK=npm run lint --silent && npm run typecheck --silent && npm --prefix Backend run typecheck --silent && npm --prefix Backend run check:route-tests --silent
       # As ci.yml states them: every connection, the same database.
       - TEST_DATABASE_URL=postgres://vif:vif@localhost:5432/veriform_test
       - MIGRATION_DATABASE_URL=postgres://vif:vif@localhost:5432/veriform_test
