@@ -11,7 +11,7 @@ CI's commands work here as written. `apt-get install postgresql`,
 
 | Service  | Address          | Notes |
 |----------|------------------|-------|
-| Postgres | `localhost:5432` | user `vif` / `vif`, superuser. Databases `veriform_test` (the suite's) and `veriform` (the isolation check's). Empty until migrated. |
+| Postgres | `localhost:5432` | user `vif` / `vif`, superuser. Databases `veriform_test` (the suite's), `veriform` (the isolation check's) and `veriform_uitest` (the browser journeys'). Empty until migrated. |
 | Redis    | `localhost:6379` | Persistence off. Leave `REDIS_URL` UNSET, as CI does: setting it switches api-limits to live enforcement, which the suite is not written against. |
 
 Every connection string is already in the environment, as ci.yml states them:
@@ -36,6 +36,24 @@ check reads `veriform`; migrate that too when you run it:
 `MIGRATION_DATABASE_URL=postgres://vif:vif@localhost:5432/veriform npm run db:migrate`.
 
 Everything here is disposable. Drop, recreate, truncate and re-migrate freely.
+
+# Browser journeys (CI's ui / verify job) run here too
+
+The test gate runs them after the suites pass, exactly as ui.yml does: the
+UI_testing harness checks, the UI-test stack (API `:8090`, web `:5174`) on
+`veriform_uitest`, the verify checks and `npm run e2e` in headless Chromium.
+Run the whole job yourself, the way the gate will:
+
+```
+bash /app/e2e-gate.sh
+```
+
+It starts and stops its own stack; leave ports 8090 and 5174 free, and do not
+start `npm run uitest:stack` yourself alongside it. Each journey asserts what an
+action PERSISTED in the database. When a change deliberately alters what an
+action does (it now asks before saving, say), update that journey in
+`UI_testing/e2e/` to the new behaviour - never revert the feature to satisfy
+it. Failure screenshots and traces land in `UI_testing/test-results/`.
 
 # What is NOT here
 

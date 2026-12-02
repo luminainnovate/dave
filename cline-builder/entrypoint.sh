@@ -742,6 +742,7 @@ run_test_gate() {
     if [ $GATE_EXIT -eq 0 ]; then
         echo "  ✅ Test gate PASSED"
         report_event "🧪 Test gate passed: \`${CMD}\` (iteration ${ITERATION}). Log: \`${KEPT_LOG}\`"
+        run_e2e_gate "$ITERATION" || return 1
         return 0
     fi
 
@@ -817,6 +818,53 @@ run_test_gate() {
     report_event "🧪 Test gate failed: \`${CMD}\` exited ${GATE_EXIT} (iteration ${ITERATION}). Log: \`${KEPT_LOG}\`"
     record_gate_failure "$ITERATION" "$CMD" "$GATE_EXIT" "exited ${GATE_EXIT}" "$GATE_LOG"
     return 1
+}
+
+# The browser journeys CI runs after its suites (TEST_GATE_E2E), as the gate's
+# last step. Only reached once the main suite has passed: CI's browser job is
+# the slowest and the least informative about a unit-level break.
+#
+# The command's exit status is the verdict (see the ephemeral e2e script):
+#   0 pass; 3 the environment could not run the journeys - reported and skipped,
+#   never a pass; anything else a failure the next iteration gets, like a test.
+# Its pass event does not say "Test gate passed", so ship.py's Verification
+# section still names the main suite's command.
+TEST_GATE_E2E_TIMEOUT=$(jq -r '.limits.test_gate_e2e_timeout_secs // 1500' "$CONFIG_PATH")
+run_e2e_gate() {
+    local ITERATION=$1
+    [ -n "${TEST_GATE_E2E:-}" ] || return 0
+    echo "  🧪 Test gate browser journeys: ${TEST_GATE_E2E} (timeout ${TEST_GATE_E2E_TIMEOUT}s)"
+    local E2E_LOG="/workspace/.cline_logs/test_gate_e2e_iter_${ITERATION}.txt"
+    set +e
+    timeout "$TEST_GATE_E2E_TIMEOUT" bash -c "cd /workspace && ${TEST_GATE_E2E}" > "$E2E_LOG" 2>&1
+    local E2E_EXIT=$?
+    set -e
+    local KEPT
+    KEPT=$(keep_gate_log "$E2E_LOG" "$ITERATION" "e2e${E2E_EXIT}")
+    case $E2E_EXIT in
+        0)
+            echo "  ✅ Browser journeys PASSED"
+            report_event "🧭 Browser journeys passed: \`${TEST_GATE_E2E}\` (iteration ${ITERATION}). Log: \`${KEPT}\`"
+            return 0 ;;
+        3)
+            echo "  ⚠ BROWSER JOURNEYS SKIPPED: the environment could not run them."
+            grep -E "^E2E ENVIRONMENT:" "$E2E_LOG" | tail -n 1 | sed 's/^/      /'
+            report_event "⚠️ Browser journeys skipped: the environment could not run them ($(grep -E '^E2E ENVIRONMENT:' "$E2E_LOG" | tail -n 1 | sed 's/^E2E ENVIRONMENT: //')). Completion of that step is self-reported. Log: \`${KEPT}\`"
+            return 0 ;;
+        124)
+            echo "  ❌ Browser journeys TIMED OUT after ${TEST_GATE_E2E_TIMEOUT}s"
+            report_event "🧭 Browser journeys timed out after ${TEST_GATE_E2E_TIMEOUT}s (iteration ${ITERATION}). Log: \`${KEPT}\`"
+            record_gate_failure "$ITERATION" "$TEST_GATE_E2E" "$E2E_EXIT" "the browser journeys timed out after ${TEST_GATE_E2E_TIMEOUT}s" "$E2E_LOG"
+            return 1 ;;
+        *)
+            echo "  ❌ Browser journeys FAILED (exit ${E2E_EXIT})"
+            sed -E 's/\x1b\[[0-9;]*m//g' "$E2E_LOG" \
+                | grep -E "^E2E FAILED:|✘|[0-9]+\) \[|Error:|Expected|Received|[0-9]+ failed" \
+                | tail -n 10 | sed 's/^/      /'
+            report_event "🧭 Browser journeys failed (iteration ${ITERATION}), as CI's ui / verify would: $(grep -E '^E2E FAILED:' "$E2E_LOG" | tail -n 1 | sed 's/^E2E FAILED: //'). The next iteration gets the failures. Log: \`${KEPT}\`"
+            record_gate_failure "$ITERATION" "$TEST_GATE_E2E" "$E2E_EXIT" "the browser journeys CI also runs failed - a journey asserts what the app PERSISTED, so a deliberate behaviour change needs its journey updated in UI_testing/e2e/, not the feature reverted" "$E2E_LOG"
+            return 1 ;;
+    esac
 }
 
 # The failure the next iteration reads in .build_issues.md.
