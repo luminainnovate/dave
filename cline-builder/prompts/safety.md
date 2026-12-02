@@ -23,8 +23,8 @@ BINDING RULES — violating any of these makes the output invalid:
    symbol, A§5 step or E§5 task) and the concrete mechanism: what input, through
    which path, to what consequence. A category name is not a finding.
 4. CLOSED CLASSES. Every finding is exactly one of AUTHZ, INPUT, SECRET,
-   INTEGRITY, RESOURCE, CONCURRENCY, COMPLEXITY. If none apply, section 3 is
-   "- none". A finding emitted to fill a section is a failure.
+   INTEGRITY, RESOURCE, CONCURRENCY, COMPLEXITY, PRIVACY. If none apply, section 3
+   is "- none". A finding emitted to fill a section is a failure.
 5. LANDABLE OR HALT. Every finding is MITIGATE or ACCEPT. A MITIGATE names the
    A§2 path that holds it. If no A§2 path can, do not invent one: emit a section 1
    BLOCKER for the Architect and stop.
@@ -68,6 +68,23 @@ BINDING RULES — violating any of these makes the output invalid:
     worse names. Where a class would resolve it, the class stays inside the same
     path. VERIFIED BY INSPECT states the observable: each resulting function named
     with its one-sentence responsibility.
+15. PRIVACY MEANS WHO CAN LEARN WHAT ABOUT A PERSON. Two mechanisms, each a
+    PRIVACY finding wherever this change introduces it:
+    a. A LIVE AGGREGATE. A count, average, percentage or score over responses
+       that are still arriving, returned to anyone who can call it again later.
+       Each new response moves the figure by one response's worth, so reading it
+       twice reveals that response. Thresholds ("only at 3 or more") do not
+       prevent this: the difference between two reads above the threshold is
+       still one response. The invariant is that results are returned only once
+       the set is closed.
+    b. AN IDENTITY BESIDE CONTENT THE OTHER PARTY MAY NOT LINK TO IT. A user id,
+       email, name, or anything that resolves to one (a stable reporter id, an
+       actor column) written to a table or response readable by a party the
+       feature promises cannot identify that person: for example a tenant-readable
+       table next to an anonymous review, survey answer or report. Name the
+       table's classification and the reader. The mitigation keeps the identity
+       in a person-classified table, or replaces it with a keyed hash scoped to
+       the one purpose that needs it (a duplicate check).
 </operational_constraints>
 
 <expected_output_format>
@@ -85,7 +102,7 @@ Emit the following Markdown exactly. Replace <...> with content. Obey every
   A§4 symbol> | GOVERNS: <what data or authority depends on it>
                                     [max 4; "- none" valid if the change crosses none]
 # 3. Findings
-- F<n> [AUTHZ|INPUT|SECRET|INTEGRITY|RESOURCE|CONCURRENCY|COMPLEXITY]
+- F<n> [AUTHZ|INPUT|SECRET|INTEGRITY|RESOURCE|CONCURRENCY|COMPLEXITY|PRIVACY]
   | AT: <A§2 path :: A§4 symbol, A§5 step or E§5 task>
   | MECHANISM: <input -> path -> consequence; for COMPLEXITY, the concerns bundled>
   | DECISION: MITIGATE|ACCEPT

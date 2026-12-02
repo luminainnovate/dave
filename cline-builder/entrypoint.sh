@@ -1274,6 +1274,22 @@ fi
 ITERATION=0
 BUILD_COMPLETE=false
 
+# The verify step's README duty. A new build needs one, so it is a completion
+# condition. An existing project already has one, and asking every verify step
+# to "create a README" there meant appending an entry per change to a README
+# thousands of lines long - in the agent's own words, which claimed tests that
+# were never written and files that were never touched, and then shipped. For
+# those the README is left alone unless the change alters how the project is
+# run; what was verified goes in the PR, from the gate's own logs (ship.py).
+# Decided once, before the first iteration writes anything.
+if [ -f /workspace/README.md ]; then
+    README_STEP="README.md already exists. Change it ONLY if this change alters how the project is installed, configured or run, and then only that section. Do not add a section describing this change, what was built or how it was verified: the pull request reports that from the test gate's logs."
+    README_DONE="every task is implemented"
+else
+    README_STEP="MUST DO: Create a 'README.md' file that clearly explains what the project is and EXACTLY how to run it."
+    README_DONE="has a README"
+fi
+
 while [ $ITERATION -lt $MAX_ITERATIONS ] && [ "$BUILD_COMPLETE" = false ]; do
     ITERATION=$((ITERATION + 1))
     echo ""
@@ -1473,9 +1489,9 @@ ${REVIEW_FILES}
     [STABILITY PROTOCOL]: Do not start by reading the entire codebase. Run the project's primary test suite immediately (check the TOOLCHAIN block in .clinerules for the correct command). Use the failures to identify which files actually need inspection.
     1) Verify all tasks from .clinerules are implemented and the code runs as expected. 
     2) [QUALITY RECONCILIATION]: Read '.cline_context/quality_audit.md'. If current implementation has resolved any of these critiques, REMOVE them from the file.
-    3) MUST DO: Create a 'README.md' file that clearly explains what the project is and EXACTLY how to run it. 
+    3) ${README_STEP}
     4) Check if '.cline_context/.build_issues.md' already exists. If it does, READ it. Cross off or remove the issues that were fixed in this iteration.
-    5) If the app is 100% working, safe, and has a README, create the file '/workspace/.build_complete' containing 'VERIFIED'. That exact path is the only marker: a '.build_complete' anywhere else (Backend/, .cline_context/) is not it and does not count.
+    5) If the app is 100% working, safe, and ${README_DONE}, create the file '/workspace/.build_complete' containing 'VERIFIED'. That exact path is the only marker: a '.build_complete' anywhere else (Backend/, .cline_context/) is not it and does not count.
     6) CONTINUITY: Watch for '[STABILITY MONITOR]' markers in history. If a turn was cut off, do not re-read from the beginning; pick up exactly where you left off.
     7) Before testing, if a port is in use, YOU MUST ONLY use 'npx kill-port <portnumber>' to free it."
     VERIFY_MSG=$(act_mode "$VERIFY_MSG")
@@ -1496,8 +1512,12 @@ ${REVIEW_FILES}
 
     SAFETY_MSG="IMPORTANT: First read '.cline_context/.session_state.md' to understand what has been done so far.
     [STABILITY PROTOCOL]: Do not perform an exhaustive top-to-bottom audit of every file. Use 'searchFiles' (grep) to hunt for hazardous patterns like 'unsafe', 'shell', or hardcoded paths. Only deep-dive into the specific files and lines that flag these risks.
-    1) Audit for: Input validation, Path traversal, Hardcoded secrets, Injection risks, Infinite loops, Missing error handling. 
-    2) If you find critical issues, attempt to FIX THEM DIRECTLY in the code. 
+    1) Audit for: Input validation, Path traversal, Hardcoded secrets, Injection risks, Infinite loops, Missing error handling.
+    1b) PRIVACY — audit the code this build wrote for two more things, and treat each as critical:
+        - A LIVE AGGREGATE: a count, average, percentage or score over responses that are still arriving (an open survey, an open review period), returned to anyone who can call it again. Two reads reveal the response in between, whatever the minimum-count threshold. Results must only be returned once the set is closed.
+        - AN IDENTITY BESIDE ANONYMOUS CONTENT: a user id, email or name (or a stable id that resolves to one) stored in a table or returned by a route that the party who must not identify the person can read — e.g. a reporter's user id in a tenant-readable table next to an anonymous review. Keep it in a person-only table or store a keyed hash instead.
+        Use 'searchFiles' for the tables and routes this build added (new migrations, new route files) and check each against both.
+    2) If you find critical issues, attempt to FIX THEM DIRECTLY in the code.
     3) If you fix them or the code is already safe, append 'SAFE' to '/workspace/.build_complete' (append, never overwrite). If that file does not exist, the verify step did not pass: do not create it, and do not write 'SAFE' anywhere else.
     4) CONTINUITY: Watch for '[STABILITY MONITOR]' markers in history. If a turn was cut off, do not re-read from the beginning; pick up exactly where you left off.
     5) Before testing, if a port is in use, YOU MUST ONLY use 'npx kill-port <portnumber>' to free it."
