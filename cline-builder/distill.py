@@ -2557,37 +2557,91 @@ def _normalise_quote(text: str) -> str:
     return " ".join(text.split())
 
 
+def _read_lines(project_dir: str, path: str):
+    """The file's lines, or None when it is missing or unreadable."""
+    full = os.path.join(project_dir, path)
+    if not os.path.isfile(full):
+        return None
+    try:
+        with open(full, "r", encoding="utf-8", errors="replace") as f:
+            return f.read().splitlines()
+    except OSError:
+        return None
+
+
+def locate_quote(lines: list, quote: str):
+    """
+    The 1-based line the quote starts on, or None when the file does not hold it.
+
+    Whitespace and line breaks are folded, so a quote spanning lines is found.
+    The first occurrence wins.
+    """
+    want = _normalise_quote(quote)
+    if not want:
+        return None
+    width = RELIANCE_WINDOW_LINES
+
+    def holds(a, b):
+        return want in _normalise_quote(" ".join(lines[a:b]))
+
+    first = next((i for i in range(len(lines)) if holds(i, i + width)), None)
+    if first is None:
+        return None
+    start = first
+    while start + 1 < len(lines) and holds(start + 1, first + width):
+        start += 1
+    return start + 1
+
+
 def check_reliance(project_dir: str, reliance: "Reliance") -> str:
     """
-    "" when the cited quote is in that file at (or just below) that line,
-    otherwise why not, in a sentence the architect can act on.
+    "" when the cited file holds the quoted text, otherwise why not, in a
+    sentence the architect can act on.
+
+    The quote is the evidence; the line number is only where to look. The
+    source the architect is shown carries no line numbers, so a model quoting
+    the right code routinely names the wrong line - a design was refused three
+    times for citing line 104 for a quote on line 44. `correct_reliance_lines`
+    rewrites the number instead of spending a model call on it.
     """
     # Counted as identifiers, not spaces: `where(eq(users.shareToken, token.data))`
     # is one whitespace word and six identifiers, and it is a perfectly good quote.
     if len(re.findall(r"\w+", reliance.quote)) < RELIANCE_MIN_QUOTE_WORDS:
         return (f"the quote has fewer than {RELIANCE_MIN_QUOTE_WORDS} words, which "
                 f"proves nothing; copy the line that shows the behaviour")
-    full = os.path.join(project_dir, reliance.path)
-    if not os.path.isfile(full):
+    lines = _read_lines(project_dir, reliance.path)
+    if lines is None:
         return "there is no such file in the workspace"
-    try:
-        with open(full, "r", encoding="utf-8", errors="replace") as f:
-            lines = f.read().splitlines()
-    except OSError:
-        return "the file could not be read"
-    if reliance.line < 1 or reliance.line > len(lines):
-        return f"the file has {len(lines)} lines, so line {reliance.line} does not exist"
-    start = max(0, reliance.line - 1 - 2)
-    end = min(len(lines), reliance.line - 1 + RELIANCE_WINDOW_LINES)
-    region = _normalise_quote(" ".join(lines[start:end]))
-    if _normalise_quote(reliance.quote) in region:
+    if locate_quote(lines, reliance.quote) is not None:
         return ""
-    anywhere = _normalise_quote(" ".join(lines))
-    if _normalise_quote(reliance.quote) in anywhere:
-        return (f"the quote is in the file but not at line {reliance.line}; cite the "
-                f"line it is on")
-    return (f"the quoted text is not in the file. Read what lines "
-            f"{start + 1}-{end} actually do before relying on them")
+    if 1 <= reliance.line <= len(lines):
+        start = max(1, reliance.line - 2)
+        end = min(len(lines), reliance.line + RELIANCE_WINDOW_LINES)
+        return (f"the quoted text is not in the file. Read what lines {start}-{end} "
+                f"actually do before relying on them")
+    return "the quoted text is not in the file. Read the file before relying on it"
+
+
+def correct_reliance_lines(project_dir: str, document: str) -> str:
+    """
+    Rewrite each RELIES bullet's line number to where its quote actually starts.
+
+    Only the number changes, and only on a bullet whose quote was found; a
+    failing citation is left exactly as written for the correction round.
+    """
+    out = []
+    for line in (document or "").splitlines(keepends=True):
+        m = _RELIES_RE.match(line.rstrip("\n"))
+        if m:
+            r = Reliance(_rel_path(m.group(1)), int(m.group(2)), m.group(3).strip(), "")
+            lines = _read_lines(project_dir, r.path)
+            actual = locate_quote(lines, r.quote) if lines is not None else None
+            if actual is not None and actual != r.line:
+                print(f"     ↳ {r.path}: quote found at line {actual}, not {r.line}; "
+                      f"corrected", flush=True)
+                line = line[:m.start(2)] + str(actual) + line[m.end(2):]
+        out.append(line)
+    return "".join(out)
 
 
 def failed_reliances(project_dir: str, document: str) -> list:
@@ -2632,6 +2686,7 @@ def verify_design_reliance(client, model_config, prompt: str, target_content: st
     """
     if not result or detect_blockers(result) or is_unverified(result):
         return result
+    result = correct_reliance_lines(project_dir, result)
     failures = failed_reliances(project_dir, result)
     if not failures:
         cited = len(parse_reliances(result))
@@ -2657,9 +2712,9 @@ def verify_design_reliance(client, model_config, prompt: str, target_content: st
             "Your previous design relied on existing code through these RELIES "
             "citations, and each was checked against the workspace and FAILED:\n"
             f"{_render_reliance_failures(failures)}\n"
-            "The files are below. Redesign: quote what the code actually says, at the "
-            "line it is on, and if it does not do what you assumed, design around what "
-            "it does (R22).\n"
+            "The files are below. Redesign: quote what the code actually says, copied "
+            "exactly, and if it does not do what you assumed, design around what it "
+            "does (R22).\n"
             "</RELIANCE_CHECK>\n" + evidence
         )
         update_status(f"Checking relied-on code (round {round_no})")
@@ -2675,7 +2730,7 @@ def verify_design_reliance(client, model_config, prompt: str, target_content: st
             print("  ⚠ The re-run did not produce a design; keeping the previous one.",
                   flush=True)
             break
-        result = candidate
+        result = correct_reliance_lines(project_dir, candidate)
         failures = failed_reliances(project_dir, result)
         if not failures:
             print(f"  ✓ Relied-on citations check out after round {round_no}.", flush=True)
