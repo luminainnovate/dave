@@ -4215,6 +4215,14 @@ class _OrchestratorEngine(jira_runner.Engine):
             return None, final
         return document, final
 
+    async def use_design(self, messages: list, pass_key: str, document: str) -> None:
+        # Leave the workspace as the review gate would: every design document
+        # archived, every other pass's saved result gone (entrypoint.sh's
+        # non-resume `rm -f distill_*.md`), and the gate's marker naming the pass.
+        # Otherwise the resume build would reuse an engineer or safety pass saved
+        # for the previous subtask.
+        await asyncio.to_thread(_install_design_document, messages, pass_key, document)
+
     async def build(self, messages: list, pass_key: str):
         reply = await _trigger_build_pipeline_safe(
             messages,
@@ -4618,6 +4626,25 @@ def _write_design_pass(messages: list, pass_key: str) -> None:
             f.write(pass_key)
     except Exception as e:
         logger.warning(f"Could not record the design pass: {e}")
+
+
+def _install_design_document(messages: list, pass_key: str, document: str) -> None:
+    """Write `document` as `pass_key`'s approved design, as if the gate had run."""
+    path = _design_review_path(messages, pass_key)
+    if not path:
+        raise RuntimeError("no project directory is bound to this conversation")
+    for key in DESIGN_PASSES:
+        _archive_design_document(messages, key)
+    context = os.path.dirname(path)
+    os.makedirs(context, exist_ok=True)
+    for name in os.listdir(context):
+        if name.startswith("distill_") and name.endswith(".md"):
+            os.remove(os.path.join(context, name))
+    _write_design_pass(messages, pass_key)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(document)
+    os.replace(tmp, path)
 
 
 def _read_design_pass(messages: list) -> str:

@@ -7,6 +7,10 @@ Each subtask goes through exactly the path a person drives by hand today:
     design pass (`!architect`, or `!bugfix` for a subtask labelled `bug`)
       -> approve -> build -> ship confirm -> CI gate -> merged and green
 
+A bug whose ticket already says what is wrong, how to fix it and how to tell
+it is fixed skips the diagnostic pass: the ticket is the diagnosis, and the
+build is told to work test-first from it (see is_diagnosed).
+
 Every step a person approved by hand is now approved automatically, but only
 when the gate that already guards it passes:
 
@@ -43,6 +47,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 
 logger = logging.getLogger("jira_runner")
@@ -64,6 +69,12 @@ DEFERRED_STATUSES = {s.strip().lower() for s in _env("JIRA_DEFERRED_STATUSES", "
 LABEL_ACTIVE = "agent-dave"      # Dave started this subtask
 LABEL_BLOCKED = "dave-blocked"   # Dave stopped on it; a person is needed
 BUGFIX_LABELS = {"bug", "bugfix"}
+# A bug ticket with a heading from each of these sets carries its own diagnosis.
+DIAGNOSED_FIX_HEADINGS = {"fix", "the fix", "fix plan", "proposed fix", "solution"}
+DIAGNOSED_CHECK_HEADINGS = {"acceptance criteria", "reproduction", "steps to reproduce",
+                            "how to reproduce", "repro", "tests", "test"}
+# Opts a diagnosed-looking bug back into the full diagnostic pass.
+LABEL_NEEDS_DIAGNOSIS = _env("JIRA_NEEDS_DIAGNOSIS_LABEL", "needs-diagnosis").lower()
 # A person does this subtask: the run pauses before it until it is Done.
 LABEL_HUMAN = _env("JIRA_HUMAN_LABEL", "human").lower()
 
@@ -118,6 +129,9 @@ class Engine:
     design(messages, pass_key) -> (document_text_or_None, chat_text)
         Run the design pass and wait for it. The document is None when the pass
         did not produce a buildable one (no document, or UNVERIFIED).
+    use_design(messages, pass_key, document) -> None
+        Make `document` the approved design for `pass_key`, in place of running
+        the pass, exactly as if the pass had written it.
     build(messages, pass_key) -> (container_name_or_None, chat_text)
         Start the approved build. Returns once the container is launched.
     container_running(name) -> bool
@@ -209,6 +223,81 @@ def pass_for(issue: dict) -> str:
     return "bugfix" if (labels & BUGFIX_LABELS or issue["type"].lower() == "bug") else "architect"
 
 
+_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$", re.M)
+
+
+def _headings(text: str) -> set:
+    """The markdown headings of a description, lower-cased, numbering and colons dropped."""
+    out = set()
+    for h in _HEADING_RE.findall(text or ""):
+        h = re.sub(r"^\d+[.)]\s*", "", h.strip().rstrip(":").strip()).lower()
+        out.add(h)
+    return out
+
+
+def is_diagnosed(issue: dict) -> bool:
+    """
+    Whether a bug ticket already carries its own diagnosis.
+
+    The bugfix pass is built for a bug nobody has explained yet: it traces the
+    code to one defect, writes a reproduction test from nothing, and must see it
+    fail before anything is built. A ticket that already names the cause, the
+    fix and the checks for it - most of ours, filed from code reviews - sends a
+    local model to redo the hardest step from a 95k-token prompt, and stops the
+    run when it cannot (it wrote a test without knowing how this repo's tests
+    are set up, three times). For those the ticket is the diagnosis.
+
+    Diagnosed means a bug with a fix section and an acceptance-criteria or
+    reproduction section. `needs-diagnosis` sends one back to the full pass.
+    """
+    if pass_for(issue) != "bugfix":
+        return False
+    if LABEL_NEEDS_DIAGNOSIS in {lbl.lower() for lbl in issue["labels"]}:
+        return False
+    heads = _headings(issue["description"] or "")
+    return bool(heads & DIAGNOSED_FIX_HEADINGS) and bool(heads & DIAGNOSED_CHECK_HEADINGS)
+
+
+def diagnosed_document(issue: dict) -> str:
+    """
+    The bugfix design document for a diagnosed bug: the ticket, and how to build it.
+
+    Takes the place of the Diagnostic Engineer's output, so the build's later
+    passes and Cline read it where they would read a diagnosis. It carries no
+    REPRO declaration: the reproduction is the build's first step, written as
+    tests in the repo's own style, where Cline can read the neighbouring tests'
+    setup rather than guess it.
+    """
+    return "\n".join([
+        "# Distillation Intermediate: Bugfix",
+        "",
+        f"# Diagnosis supplied by the ticket: {issue['key']}",
+        "",
+        "The cause and the fix below are the ticket's own. It was diagnosed before it "
+        "was filed, and the diagnosis was not re-derived here. Build it test-first.",
+        "",
+        "## How to build this",
+        "",
+        "- RED FIRST: before changing any code, write each acceptance criterion (or "
+        "reproduction) below as a test that FAILS against the code as it is now.",
+        "- COPY THE SETUP: put the tests beside the existing tests for the code the "
+        "ticket names, and build them the way that test file builds its app, session, "
+        "database and seed data. Read its imports and setup first; do not invent a harness.",
+        "- CONFIRM THE CAUSE: run the new tests and check each fails for the reason the "
+        "ticket gives. One that already passes means the ticket is wrong on that point: "
+        "write that to `.cline_context/.build_issues.md` and leave that behaviour alone.",
+        "- FIX ONLY WHAT IT SAYS: make the changes the ticket's fix describes. No "
+        "renames, refactors, cleanups or other fixes; note anything else you see in "
+        "`.cline_context/.build_issues.md`.",
+        "- GREEN: run the new tests, then the project's whole test suite.",
+        "",
+        f"## The ticket: {issue['key']}: {issue['summary']}",
+        "",
+        (issue["description"] or "").strip(),
+        "",
+    ])
+
+
 def unit_prompt(story: dict, issue: dict) -> str:
     """The message the design pass reads in place of a pasted ticket."""
     if issue["key"] == story["key"]:
@@ -276,6 +365,26 @@ class StoryRun:
         return [{"role": "user", "content": self.anchor},
                 {"role": "user", "content": prompt},
                 {"role": "user", "content": command}]
+
+    async def _design(self, key: str, prompt: str, pass_key: str) -> None:
+        """Run the design pass until it gives an approvable document, and comment it."""
+        # An aborted or empty design is run again, as a person would re-run
+        # `!architect`; it is never approved.
+        for attempt in range(1, DESIGN_ATTEMPTS + 1):
+            document, text = await self.engine.design(self._messages(prompt, f"!{pass_key}"),
+                                                      pass_key)
+            if document:
+                break
+            if attempt < DESIGN_ATTEMPTS:
+                self.engine.note(f"🔁 {key}: the {pass_key} pass produced no design that can "
+                                 f"be approved; running it again ({attempt + 1}/{DESIGN_ATTEMPTS}).")
+        if not document:
+            raise Blocked(f"The {pass_key} pass did not produce a design that can be "
+                          f"approved ({DESIGN_ATTEMPTS} attempt(s)):\n\n{_plain(text)[:1500]}")
+        excerpt = document[:DESIGN_EXCERPT_CHARS]
+        more = "\n\n(truncated)" if len(document) > DESIGN_EXCERPT_CHARS else ""
+        await self._jira("comment", key, f"📐 Design approved automatically ({pass_key} pass):"
+                                         f"\n\n{excerpt}{more}")
 
     # -- the run -------------------------------------------------------------
 
@@ -431,23 +540,21 @@ class StoryRun:
 
         prompt = unit_prompt(story, issue)
         self._save(phase="design")
-        # An aborted or empty design is run again, as a person would re-run
-        # `!architect`; it is never approved.
-        for attempt in range(1, DESIGN_ATTEMPTS + 1):
-            document, text = await self.engine.design(self._messages(prompt, f"!{pass_key}"),
-                                                      pass_key)
-            if document:
-                break
-            if attempt < DESIGN_ATTEMPTS:
-                self.engine.note(f"🔁 {key}: the {pass_key} pass produced no design that can "
-                                 f"be approved; running it again ({attempt + 1}/{DESIGN_ATTEMPTS}).")
-        if not document:
-            raise Blocked(f"The {pass_key} pass did not produce a design that can be "
-                          f"approved ({DESIGN_ATTEMPTS} attempt(s)):\n\n{_plain(text)[:1500]}")
-        excerpt = document[:DESIGN_EXCERPT_CHARS]
-        more = "\n\n(truncated)" if len(document) > DESIGN_EXCERPT_CHARS else ""
-        await self._jira("comment", key, f"📐 Design approved automatically ({pass_key} pass):"
-                                         f"\n\n{excerpt}{more}")
+        if is_diagnosed(issue):
+            # The ticket is the diagnosis; see is_diagnosed. Written where the
+            # diagnostic pass would have written it, for the build to resume from.
+            await self.engine.use_design(self._messages(prompt, f"!{pass_key}"), pass_key,
+                                         diagnosed_document(issue))
+            self.engine.note(f"🩺 {key}: the ticket carries its diagnosis; skipping the "
+                             f"diagnostic pass and building test-first from it.")
+            await self._jira("comment", key,
+                             "📐 The ticket already says what is wrong, how to fix it and how "
+                             "to check it, so the diagnostic pass was skipped. The build "
+                             "writes the acceptance criteria as failing tests first, then "
+                             f"applies the fix. (Label `{LABEL_NEEDS_DIAGNOSIS}` to have it "
+                             "diagnosed from scratch instead.)")
+        else:
+            await self._design(key, prompt, pass_key)
 
         self._save(phase="build")
         container, text = await self.engine.build(self._messages(prompt, "!approve"), pass_key)
