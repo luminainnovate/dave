@@ -122,6 +122,9 @@ class FakeEngine(jira_runner.Engine):
         self.calls.append(("design", pass_key, messages))
         return self.document, "design text"
 
+    async def use_design(self, messages, pass_key, document):
+        self.calls.append(("use_design", pass_key, document))
+
     async def build(self, messages, pass_key):
         self.calls.append(("build", pass_key, messages))
         if not self.build_ok:
@@ -626,6 +629,73 @@ def test_text_to_adf_links_urls():
     check("two paragraphs", len(paras) == 2, adf)
     check("url linked without trailing dot",
           link and link[0]["marks"][0]["attrs"]["href"] == "https://github.com/x/y/pull/3", link)
+
+
+DIAGNOSED = """## Problem
+
+Interview reviews are always rejected with a 400.
+
+## Fix
+
+1. In `validateReviewContent`, require `recommendScore` for employee reviews only.
+
+## Acceptance criteria
+
+- An interview review without `recommendScore` gets 201.
+"""
+
+
+def test_a_diagnosed_bug_skips_the_diagnostic_pass():
+    jira = FakeJira(story(), [issue("KAN-2", labels=["bug"], description=DIAGNOSED)])
+    engine = FakeEngine()
+    run(jira, engine)
+    check("no diagnostic pass; the ticket is the design, then build and ship",
+          [c[0] for c in engine.calls] == ["use_design", "build", "ship"], engine.calls)
+    if engine.calls and engine.calls[0][0] == "use_design":
+        _, pass_key, document = engine.calls[0]
+        check("as the bugfix design", pass_key == "bugfix", pass_key)
+        check("carries the ticket", DIAGNOSED.strip() in document, document)
+        check("and says to write the failing tests first", "RED FIRST" in document, document)
+        check("built from the bugfix design", engine.calls[1][1] == "bugfix", engine.calls[1])
+    check("the ticket says the pass was skipped and how to undo it",
+          any("diagnostic pass was skipped" in c and "needs-diagnosis" in c
+              for c in jira.comments("KAN-2")), jira.comments("KAN-2"))
+    check("delivered", jira.issues["KAN-2"]["status"] == "Done", jira.log)
+
+
+def test_needs_diagnosis_label_runs_the_full_pass():
+    jira = FakeJira(story(), [issue("KAN-2", labels=["bug", "needs-diagnosis"],
+                                    description=DIAGNOSED)])
+    engine = FakeEngine()
+    run(jira, engine)
+    check("diagnosed by the pass", engine.calls[0][:2] == ("design", "bugfix"), engine.calls[0][:2])
+
+
+def test_a_bug_without_a_fix_is_diagnosed_by_the_pass():
+    jira = FakeJira(story(), [issue("KAN-2", labels=["bug"], description=(
+        "## Problem\n\nThe page 500s.\n\n## Steps to reproduce\n\n1. Open it."))])
+    engine = FakeEngine()
+    run(jira, engine)
+    check("design pass ran", engine.calls[0][:2] == ("design", "bugfix"), engine.calls[0][:2])
+
+
+def test_a_feature_with_the_same_headings_is_still_designed():
+    jira = FakeJira(story(), [issue("KAN-2", description=DIAGNOSED)])
+    engine = FakeEngine()
+    run(jira, engine)
+    check("architect pass ran", engine.calls[0][:2] == ("design", "architect"), engine.calls[0][:2])
+
+
+def test_diagnosed_headings_are_read_loosely():
+    def diag(desc, labels=("bug",), itype=None):
+        return jira_runner.is_diagnosed(issue("KAN-9", labels=list(labels), itype=itype,
+                                              description=desc))
+    check("numbered, colon, other level", diag("### 2. Fix:\nx\n# Reproduction\ny"))
+    check("Bug issue type, no label", diag("## Proposed fix\nx\n## Acceptance Criteria\ny",
+                                           labels=(), itype="Bug"))
+    check("a fix without a check is not enough", not diag("## Fix\nx\n## Notes\ny"))
+    check("a word in a sentence is not a heading",
+          not diag("The fix is easy.\nAcceptance criteria: none"))
 
 
 if __name__ == "__main__":
