@@ -2,7 +2,9 @@
 Repository CRUD and pull-request support for conversation-bound projects.
 
 The orchestrator binds a chat to a project directory under `conversations/`
-(usually a symlink to a real working repo). This module lets the Expert model
+(a linked git worktree of a real repo, made by `bind_worktree.sh`, or a symlink
+to a checkout - which shares that checkout's branch with whoever else uses it,
+so a `git checkout` there moves a running build). This module lets the Expert model
 create, edit and delete files in that project, and lets the user turn the
 result into a pull request.
 
@@ -264,6 +266,51 @@ def _current_branch(root: str) -> str:
     return out
 
 
+def _is_linked_worktree(root: str) -> bool:
+    """
+    True when `root` is a `git worktree add` checkout, not a repository's own.
+
+    A linked worktree shares its branches with the main checkout, and git will
+    not check out a branch that another worktree has checked out. The base
+    branch is almost always checked out in the developer's own checkout, so a
+    linked workspace sits on a detached copy of it instead (`_checkout_base`).
+    """
+    code, git_dir = _git(root, "rev-parse", "--absolute-git-dir")
+    code2, common = _git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if code != 0 or code2 != 0:
+        return False
+    return os.path.realpath(git_dir) != os.path.realpath(common)
+
+
+def _git_common_dir(root: str) -> str:
+    """The repository's shared `.git` directory, absolute; "" outside git."""
+    code, out = _git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    return os.path.realpath(out) if code == 0 and out else ""
+
+
+def _checkout_base(root: str, base: str, check: bool = False) -> None:
+    """
+    Put the workspace on the latest `base`, ready for the next build to branch from.
+
+    In the workspace's own repository that is `checkout base` + a fast-forward
+    pull. In a linked worktree it is a detached HEAD at `origin/base`: `base`
+    itself is checked out in the developer's checkout, which git will not allow
+    twice, and moving their branch from here is exactly the interference a
+    separate worktree exists to prevent. A build branches off either the same way.
+    """
+    if not base:
+        return
+    if _is_linked_worktree(root):
+        _git(root, "fetch", "origin", base, check=check)
+        remote = f"refs/remotes/origin/{base}"
+        target = f"origin/{base}" if _git(root, "rev-parse", "--verify", remote)[0] == 0 else base
+        _git(root, "checkout", "--detach", target, check=check)
+        return
+    if _current_branch(root) != base:
+        _git(root, "checkout", base, check=check)
+    _git(root, "pull", "--ff-only", "origin", base, check=check)
+
+
 def _default_branch(root: str) -> str:
     """Best-effort detection of the remote's default branch."""
     code, out = _git(root, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
@@ -493,7 +540,10 @@ def create_pull_request(project_dir: str, conv_id: str, title: str) -> str:
 
     branch = _work_branch(conv_id)
     current = _current_branch(root)
-    base = session["base_branch"] or (_default_branch(root) if current == branch else current)
+    # "HEAD" is a detached checkout (a linked-worktree workspace between builds),
+    # which names no branch a pull request could target.
+    base = session["base_branch"] or (
+        _default_branch(root) if current in (branch, "HEAD") else current)
     session["base_branch"] = base
 
     try:

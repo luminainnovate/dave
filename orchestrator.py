@@ -2446,7 +2446,8 @@ async def _orchestrate(request: Request):
             if enable and not _get_bound_project_dir(messages):
                 return _command_response(
                     "⚠️ **No project bound.** Run `!clone <repo-url>` first, or bind an existing "
-                    "checkout by symlinking it into `conversations/`.",
+                    "checkout by symlinking it into `conversations/` (then `./bind_worktree.sh "
+                    "<name>` gives its builds a worktree of their own).",
                     is_streaming, is_native
                 )
             logger.info(f"Command: Write mode {'enabled' if enable else 'disabled'}.")
@@ -3836,6 +3837,15 @@ async def _trigger_build_pipeline(messages: list, extra_env: Optional[dict] = No
             # in another's network namespace does not even have its own hostname.
             "-e", f"BUILD_CONTAINER={container_name}",
         ]
+        # A workspace that is a linked git worktree has a `.git` FILE naming its
+        # repository's `.git/worktrees/<name>` by absolute host path. Unless that
+        # repository is at the same path inside the container, every git command
+        # there fails - the build gets no branch of its own, and the safety net's
+        # `git init` fallback would scribble on the gitfile. Mount it in place.
+        if repo_tools._is_linked_worktree(abs_target_dir):
+            common = repo_tools._git_common_dir(abs_target_dir)
+            if common:
+                cmd += ["-v", f"{common}:{common}"]
         for key, value in (extra_env or {}).items():
             cmd += ["-e", f"{key}={value}"]
         cmd.append("cline-builder")
@@ -4264,6 +4274,9 @@ class _OrchestratorEngine(jira_runner.Engine):
 
     def merged_pr(self, key: str) -> dict:
         return ship.merged_pr_for(self.workspace, key)
+
+    def lost_branch(self, container: str) -> str:
+        return ship.lost_branch(self.workspace, container)
 
     def stop_reason(self, container: str) -> str:
         """The design passes' blockers, when this container stopped on them."""

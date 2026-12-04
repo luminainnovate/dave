@@ -145,7 +145,10 @@ class Engine:
     stop_reason(container) -> str          why this build stopped before building,
                                            e.g. the design passes' blockers; "" if
                                            it did not stop on one
-    merged_pr(key) -> dict                 the merged pull request titled for this
+    lost_branch(container) -> str          why this build's edits were left off its
+                                           own branch (the workspace's branch was
+                                           switched mid-build); "" if they were not
+    merged_pr(key) -> dict                the merged pull request titled for this
                                            subtask ({url, sha}); {} if there is none
     """
     workspace = ""
@@ -154,6 +157,9 @@ class Engine:
         await asyncio.sleep(POLL_SECS)
 
     def stop_reason(self, container: str) -> str:
+        return ""
+
+    def lost_branch(self, container: str) -> str:
         return ""
 
     def merged_pr(self, key: str) -> dict:
@@ -629,6 +635,9 @@ class StoryRun:
                                       f"does not answer, so nothing was built:\n\n"
                                       f"{reason[:1500]}\n\nAdd the answer to this subtask's "
                                       f"description, then run `!jira` again.")
+                    lost = self.engine.lost_branch(container)
+                    if lost:
+                        raise Blocked(lost)
                     raise Blocked(f"The build (`{container}`) ended without leaving anything "
                                   f"to ship: it stopped on a blocker, or changed nothing. "
                                   f"`!logs` shows why.")

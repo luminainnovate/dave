@@ -549,9 +549,22 @@ clear_completion_markers all
 # =============================================================================
 setup_git_safety() {
     cd /workspace
-    
+
+    # A linked git worktree has a `.git` FILE pointing at its repository by host
+    # path, which the orchestrator mounts at the same path. If that mount is
+    # missing, git sees no repository here - and the `git init` below would turn
+    # the user's worktree into a fresh repo of its own. Building without a branch
+    # would leave the edits on whatever the worktree has checked out, so stop.
+    if [ -f ".git" ] && ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        echo "  ❌ /workspace is a git worktree, but its repository is not reachable here:"
+        echo "     $(head -1 .git)"
+        echo "     Mount that repository's .git at the same path (orchestrator.py does this"
+        echo "     for linked worktrees). Not building without a branch of its own."
+        exit 1
+    fi
+
     # Try to initialize if missing, but don't fail if we can't
-    if [ ! -d ".git" ]; then
+    if [ ! -e ".git" ]; then
         # Project has no git — initialize for local snapshot only
         if git init -q 2>/dev/null; then
             git config user.email "builder@local"

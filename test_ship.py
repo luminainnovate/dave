@@ -214,6 +214,102 @@ def test_a_build_that_stopped_before_building_records_nothing():
           ship.record_build_complete(w.root, container="c2", base="main") is not None)
 
 
+def test_a_build_moved_off_its_branch_mid_build_is_reported():
+    """KAN-327, 2026-12-04: `git checkout main && git pull` ran in the bound
+    checkout while a build ran. Its verified edits rode along onto `main`, and
+    Jira was told the build "changed nothing"."""
+    w = Workspace()
+    w.build()
+    git(w.root, "checkout", "-q", "main")  # someone else, mid-build
+    check("still no marker", ship.record_build_complete(w.root, container="c1", base="main") is None)
+    reason = ship.lost_branch(w.root, "c1")
+    check("the reason says the branch was switched", "switched" in reason, reason)
+    check("and names the stranded file", "widget.py" in reason, reason)
+    check("and that nothing was shipped", "nothing was shipped" in reason, reason)
+    check("a plain checkout is told to bind a worktree", "bind_worktree.sh" in reason, reason)
+    check("another container is not blamed", ship.lost_branch(w.root, "c2") == "")
+
+
+def test_a_build_ending_clean_off_its_branch_is_not_reported():
+    w = Workspace()
+    w.build(files={})
+    git(w.root, "checkout", "-q", "main")
+    ship.record_build_complete(w.root, container="c1", base="main")
+    check("no lost-branch note", ship.lost_branch(w.root, "c1") == "")
+
+
+class LinkedWorktree:
+    """A `git worktree add --detach` of a Workspace, as bind_worktree.sh makes."""
+
+    def __init__(self, w):
+        self.w = w
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = os.path.join(self.tmp.name, "wt")
+        git(w.root, "worktree", "add", "-q", "--detach", self.root, "origin/main")
+        os.makedirs(os.path.join(self.root, ".cline_context"))
+
+    def branch(self):
+        return git(self.root, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+
+
+def _advance_origin_main(w, name="later.txt"):
+    """Land a commit on origin/main from the developer's own checkout."""
+    w.write(name, "later\n")
+    git(w.root, "add", name)
+    git(w.root, "commit", "-q", "-m", "later")
+    git(w.root, "push", "-q", "origin", "main")
+    return w.head()
+
+
+def test_a_linked_worktree_is_recognised():
+    w = Workspace()
+    wt = LinkedWorktree(w)
+    check("the worktree is linked", ship._is_linked_worktree(wt.root))
+    check("the developer's checkout is not", not ship._is_linked_worktree(w.root))
+
+
+def test_a_linked_worktree_returns_to_a_detached_base():
+    """`main` is checked out in the developer's checkout, so git refuses it here;
+    the worktree waits on a detached origin/main instead, without moving theirs."""
+    w = Workspace()
+    wt = LinkedWorktree(w)
+    git(wt.root, "checkout", "-q", "-b", "agent/build-1700000000")
+    tip = _advance_origin_main(w)
+    git(w.root, "checkout", "-q", "-b", "someone-elses-work")  # their checkout moves on
+
+    ship._return_to_base(wt.root, "main")
+    check("the worktree is detached", wt.branch() == "HEAD", wt.branch())
+    check("at origin/main's tip", git(wt.root, "rev-parse", "HEAD").stdout.strip() == tip)
+    check("the developer's checkout was not touched", w.branch() == "someone-elses-work", w.branch())
+    check("a detached worktree's base is still main", ship.base_branch(wt.root) == "main",
+          ship.base_branch(wt.root))
+
+
+def test_a_checkout_in_the_developers_tree_does_not_move_a_worktree_build():
+    """The KAN-327 failure, replayed against a worktree: it no longer happens."""
+    w = Workspace()
+    wt = LinkedWorktree(w)
+    git(wt.root, "checkout", "-q", "-b", "agent/build-1700000000")
+    with open(os.path.join(wt.root, "widget.py"), "w") as f:
+        f.write("cache = {}\n")
+    _advance_origin_main(w)
+    git(w.root, "checkout", "-q", "main")
+    git(w.root, "pull", "-q", "--ff-only", "origin", "main")  # mid-build, in their tree
+
+    branch = ship.record_build_complete(wt.root, container="c1", base="main")
+    check("the build is still on its own branch", branch == "agent/build-1700000000", branch)
+    check("and ready to ship", (ship.read_marker(wt.root) or {}).get("state") == ship.STATE_READY)
+    check("no lost-branch note", ship.lost_branch(wt.root, "c1") == "")
+
+
+def test_a_linked_worktree_ci_fix_on_base_does_not_need_main_checked_out():
+    w = Workspace()
+    wt = LinkedWorktree(w)
+    tip = _advance_origin_main(w)
+    ship._checkout_base(wt.root, "main", check=True)  # raises if git refused
+    check("detached at the new base", git(wt.root, "rev-parse", "HEAD").stdout.strip() == tip)
+
+
 def test_a_build_that_changed_nothing_records_nothing():
     w = Workspace()
     w.build(files={})
