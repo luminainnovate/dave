@@ -931,14 +931,40 @@ def _squash_merge(root: str, pr: str, head_sha: str) -> tuple:
     --match-head-commit makes GitHub refuse the merge if the branch moved after
     CI judged it. Without it, a push landing between the last poll and this call
     would be merged on the strength of checks that never saw it.
+
+    No --delete-branch: after merging, gh would `git checkout <base>` locally,
+    which git refuses in a linked worktree while the developer's own checkout
+    has the base branch (KAN-328, 2026-12-04: merged on GitHub, reported as
+    refused). _merged moves the workspace and deletes the branch instead.
+    For the same reason a non-zero exit is checked against GitHub: if the PR
+    is merged there, it merged.
     """
-    code, out, err = _gh(root, "pr", "merge", pr, "--squash", "--delete-branch",
+    code, out, err = _gh(root, "pr", "merge", pr, "--squash",
                          "--match-head-commit", head_sha)
     if code == 0:
         return True, ""
     output = (out + err).strip()
+    data, _ = _gh_json(root, "pr", "view", pr, "--json", "state")
+    if ((data or {}).get("state") or "").upper() == "MERGED":
+        logger.warning(f"gh pr merge exited {code}, but {pr} is merged on GitHub: {output}")
+        return True, ""
     logger.error(f"gh pr merge failed: {output}")
     return False, output
+
+
+def _delete_build_branch(root: str, branch: str) -> None:
+    """
+    Best effort, after a merge: what `gh pr merge --delete-branch` used to do,
+    minus the local checkout. Only agent build branches, never the base.
+    """
+    if not branch.startswith(BUILD_BRANCH_PREFIX):
+        return
+    code, out, err = _gh(root, "api", "-X", "DELETE",
+                         f"repos/{{owner}}/{{repo}}/git/refs/heads/{branch}")
+    if code != 0 and "Reference does not exist" not in (out + err):
+        logger.warning(f"Could not delete remote branch {branch}: {(out + err).strip()}")
+    if _current_branch(root) != branch:
+        _git(root, "branch", "-D", branch)
 
 
 def _return_to_base(root: str, base: str) -> None:
@@ -1372,6 +1398,7 @@ def _advance_checks(workspace: str, marker: dict) -> None:
 def _merged(workspace: str, marker: dict, merge_sha: str) -> None:
     root = os.path.abspath(workspace)
     _return_to_base(root, marker.get("base", ""))
+    _delete_build_branch(root, marker.get("branch", ""))
     _mark_failure_resolved(workspace, marker, f"{_pr_label(marker)} passed CI and was merged")
     marker.update({
         "state": STATE_AWAITING_BASE,

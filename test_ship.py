@@ -985,6 +985,61 @@ def test_a_failed_install_is_one_issue_not_one_per_later_step():
           sum(t.startswith("ci / lint") for t in titles) == 2, titles)
 
 
+def test_the_merge_leaves_local_branches_to_us_and_cleans_up_after():
+    """gh's --delete-branch checks out the base locally, which a linked
+    worktree cannot do while the developer's checkout has it."""
+    with FakeGh() as gh:
+        w = shipped(gh)
+        head, branch = w.head(), w.branch()
+        gh.script("pr view", pr_view(head, [check_run()]), pr_view(head, merge_oid="m" * 40))
+        ship.advance(w.root)
+    merges = gh.merges()
+    check("gh is not asked to touch local branches",
+          merges and "--delete-branch" not in merges[0], merges)
+    deletes = [a for a in gh.argvs() if a[:3] == ["api", "-X", "DELETE"]]
+    check("the remote build branch is deleted",
+          deletes and deletes[0][-1].endswith(f"git/refs/heads/{branch}"), deletes)
+    check("and the local one",
+          git(w.root, "branch", "--list", branch).stdout.strip() == "", branch)
+
+
+def test_a_merge_gh_reports_as_failed_but_github_merged_is_a_merge():
+    """KAN-328, 2026-12-04: gh merged the PR, then failed locally; the ticket
+    said "GitHub refused the merge. Nothing was merged." It had merged."""
+    with FakeGh() as gh:
+        w = shipped(gh)
+        head = w.head()
+        gh.script("pr merge", {"out": "", "code": 1, "err":
+                  "failed to run git: fatal: 'main' is already used by worktree at '/x'\n"})
+        gh.script("pr view", pr_view(head, [check_run()]),
+                  pr_view(head, state="MERGED", merge_oid="m" * 40))
+        state = ship.advance(w.root)
+    check("it counts as merged", state == ship.STATE_AWAITING_BASE, state)
+    check("with the squash commit recorded",
+          ship.read_marker(w.root).get("merge_sha") == "m" * 40, ship.read_marker(w.root))
+    check("and no stall notice", "refused" not in (ship.pending_offer(w.root) or ""))
+
+
+def test_a_linked_worktree_merges_while_the_developer_has_main_checked_out():
+    """The KAN-328 stall, replayed: the build worktree ends detached on the base."""
+    with FakeGh() as gh:
+        w = Workspace()
+        wt = LinkedWorktree(w)
+        git(wt.root, "checkout", "-q", "-b", "agent/build-1700000000")
+        with open(os.path.join(wt.root, "widget.py"), "w") as f:
+            f.write("x = 1\n")
+        ship.record_build_complete(wt.root, container="c1", base="main")
+        ship.confirm(wt.root)
+        head = git(wt.root, "rev-parse", "HEAD").stdout.strip()
+        gh.script("pr view", pr_view(head, [check_run()]), pr_view(head, merge_oid="m" * 40))
+        state = ship.advance(wt.root)
+    check("merged and waiting on main", state == ship.STATE_AWAITING_BASE, state)
+    check("the worktree is detached on the base", wt.branch() == "HEAD", wt.branch())
+    check("the developer's checkout still has main", w.branch() == "main", w.branch())
+    check("the build branch is gone locally",
+          git(wt.root, "branch", "--list", "agent/build-1700000000").stdout.strip() == "")
+
+
 def test_a_refused_merge_stalls_with_the_pr_still_open():
     with FakeGh(merge_fails=True) as gh:
         w = shipped(gh)
