@@ -357,6 +357,25 @@ def test_build_that_leaves_nothing_blocks():
     check("stopped for nothing to ship", "without leaving anything to ship" in result, result)
 
 
+def test_build_moved_off_its_branch_says_so():
+    """KAN-327, 2026-12-04: a verified build's edits were carried onto `main` by a
+    checkout in the bound folder, and Jira was told it "changed nothing"."""
+    jira = FakeJira(story(), [issue("KAN-2")])
+    engine = FakeEngine()
+    real_build = engine.build
+
+    async def moved_build(messages, pass_key):
+        name, text = await real_build(messages, pass_key)
+        engine.marker = None
+        engine.running = [True]
+        return name, text
+    engine.build = moved_build
+    engine.lost_branch = lambda container: "The build ended on `main`: the branch was switched."
+    _, result = run(jira, engine)
+    check("the reason is the switched branch", "branch was switched" in result, result)
+    check("not the generic one", "without leaving anything to ship" not in result, result)
+
+
 def test_design_blocker_is_reported_with_its_question():
     """KAN-152, 2026-11-21: the safety pass stopped on an unmapped enum value and
     Jira was told only that the build "ended without leaving anything to ship"."""

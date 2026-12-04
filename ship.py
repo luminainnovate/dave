@@ -40,7 +40,8 @@ import time
 
 from typing import Optional
 
-from repo_tools import _current_branch, _default_branch, _git, _is_git_repo
+from repo_tools import (_checkout_base, _current_branch, _default_branch, _git,
+                        _is_git_repo, _is_linked_worktree)
 
 logger = logging.getLogger("Bob-Orchestrator")
 
@@ -271,12 +272,58 @@ def base_branch(workspace: str) -> str:
     if not _is_git_repo(root):
         return ""
     current = _current_branch(root)
-    if current and not current.startswith(BUILD_BRANCH_PREFIX):
+    # "HEAD" is a detached checkout - where a linked-worktree workspace waits
+    # between builds (`_checkout_base`) - and is no branch to merge into.
+    if current and current != "HEAD" and not current.startswith(BUILD_BRANCH_PREFIX):
         return current
     return _default_branch(root)
 
 
 STOPPED_NAME = ".build_stopped"
+
+# Written when a build ends off its own branch with edits in the tree: something
+# switched the workspace's branch while the container ran, and the edits rode
+# along to wherever it went. Read back by the Jira runner, which would otherwise
+# report "changed nothing" about a build that passed every gate (KAN-327,
+# 2026-12-04: `git checkout main && git pull` ran twice in the bound checkout
+# mid-build, and a verified fix was left uncommitted on `main`).
+LOST_BRANCH_NAME = ".build_lost_branch"
+
+
+def _note_lost_branch(workspace: str, container: str, branch: str, files: list) -> None:
+    root = os.path.abspath(workspace)
+    where = "a detached HEAD" if branch == "HEAD" else f"`{branch}`"
+    listed = ", ".join(f"`{p}`" for p in files[:8]) + (" …" if len(files) > 8 else "")
+    shared = "" if _is_linked_worktree(root) else (
+        " The workspace is a checkout other tools also use (it is not a linked "
+        "worktree of its own), so a `git checkout` or `git pull` run there by anyone "
+        "moves the build with it. Bind the conversation to a dedicated worktree: "
+        "`bind_worktree.sh`.")
+    text = (f"The build (`{container}`) ended on {where}, not on its own "
+            f"`{BUILD_BRANCH_PREFIX}*` branch: the workspace's branch was switched while it "
+            f"ran. Its edits are uncommitted in `{root}` ({listed}), and nothing was "
+            f"shipped.{shared} Commit them to a branch by hand, or discard them and "
+            f"build again.")
+    try:
+        with open(os.path.join(root, CONTEXT_DIR, LOST_BRANCH_NAME), "w", encoding="utf-8") as f:
+            json.dump({"container": container, "branch": branch, "text": text}, f)
+    except OSError as e:
+        logger.warning(f"Could not record the lost branch: {e}")
+    logger.warning(text)
+    record_event(workspace, f"⚠️ {text}")
+
+
+def lost_branch(workspace: str, container: str) -> str:
+    """Why this container's build was lost off its branch, or "" if it was not."""
+    if not workspace or not container:
+        return ""
+    path = os.path.join(os.path.abspath(workspace), CONTEXT_DIR, LOST_BRANCH_NAME)
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return ""
+    return data.get("text", "") if data.get("container") == container else ""
 
 
 def build_stopped(workspace: str, container: str) -> bool:
@@ -317,7 +364,11 @@ def record_build_complete(workspace: str, container: str = "", base: str = "") -
 
     branch = _current_branch(root)
     if not branch.startswith(BUILD_BRANCH_PREFIX):
-        logger.info(f"Build finished on `{branch}`, not a build branch. Nothing to offer.")
+        files = _changed_files(root, base or _default_branch(root)) if container else []
+        if files:
+            _note_lost_branch(workspace, container, branch, files)
+        else:
+            logger.info(f"Build finished on `{branch}`, not a build branch. Nothing to offer.")
         return None
 
     base = base or _default_branch(root)
@@ -892,8 +943,7 @@ def _squash_merge(root: str, pr: str, head_sha: str) -> tuple:
 
 def _return_to_base(root: str, base: str) -> None:
     """Best effort: leave the workspace somewhere sane for the next build."""
-    _git(root, "checkout", base)
-    _git(root, "pull", "--ff-only", "origin", base)
+    _checkout_base(root, base)
 
 
 def _freeze_design(workspace: str) -> str:
@@ -2337,9 +2387,7 @@ def ci_fix_request(workspace: str, include_preexisting: bool = False) -> Optiona
                 # committed with the fix (see _commit_and_push).
                 _git(root, "merge", "--no-edit", f"origin/{base}")
         else:
-            if _current_branch(root) != base:
-                _git(root, "checkout", base, check=True)
-            _git(root, "pull", "--ff-only", "origin", base, check=True)
+            _checkout_base(root, base, check=True)
     except RuntimeError as e:
         return "", {}, (
             f"❌ **Could not prepare the fix.** The workspace could not be put on "
