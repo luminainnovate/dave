@@ -515,6 +515,44 @@ def test_stalled_gate_blocks():
     check("stall stops with its reason", "CI did not finish in time" in result, result)
 
 
+def test_rerun_after_a_stalled_merge_puts_it_back_on_the_gate():
+    """2026-12-06: GitHub refused the merge (branch behind base), the person
+    merged it by hand, and the re-run stopped at once on the stale stall."""
+    jira = FakeJira(story("In Progress"),
+                    [issue("KAN-2", "In Review", labels=["agent-dave"]), issue("KAN-3")])
+    engine = FakeEngine(marker={"state": "stalled", "pr_url": "https://gh/pr/9",
+                                "stall_reason": "CI passed, but GitHub refused the merge."})
+
+    def rewatch():
+        engine.calls.append(("rewatch",))
+        # The gate's next poll finds the hand merge and moves on to base CI.
+        engine.marker = {"state": "awaiting_checks", "pr_url": "https://gh/pr/9"}
+        engine.script = list(INTEGRATED[1:])
+    engine.rewatch = rewatch
+    _, result = run(jira, engine)
+    check("put back on the gate", ("rewatch",) in engine.calls, engine.calls)
+    check("not redesigned", not any(c[0] == "design" and "KAN-2" in str(c) for c in engine.calls),
+          engine.calls)
+    check("marked Done", jira.issues["KAN-2"]["status"] == "Done", (result, jira.log))
+    check("then the next one", jira.issues["KAN-3"]["status"] == "Done", jira.log)
+
+
+def test_rerun_of_a_stall_nobody_fixed_still_stops():
+    jira = FakeJira(story("In Progress"),
+                    [issue("KAN-2", "In Review", labels=["agent-dave"]), issue("KAN-3")])
+    stalled = {"state": "stalled", "pr_url": "https://gh/pr/9",
+               "stall_reason": "CI passed, but GitHub refused the merge."}
+    engine = FakeEngine(marker=dict(stalled))
+
+    def rewatch():
+        engine.marker = {"state": "awaiting_checks", "pr_url": "https://gh/pr/9"}
+        engine.script = [dict(stalled)]
+    engine.rewatch = rewatch
+    _, result = run(jira, engine)
+    check("stops again with its reason", "refused the merge" in result, result)
+    check("next one untouched", jira.issues["KAN-3"]["status"] == "To Do", jira.log)
+
+
 def test_resume_waits_on_open_pr_without_redesigning():
     jira = FakeJira(story("In Progress"),
                     [issue("KAN-2", "In Review", labels=["agent-dave"]), issue("KAN-3")])

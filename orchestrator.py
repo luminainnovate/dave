@@ -4275,6 +4275,10 @@ class _OrchestratorEngine(jira_runner.Engine):
     def merged_pr(self, key: str) -> dict:
         return ship.merged_pr_for(self.workspace, key)
 
+    def rewatch(self) -> None:
+        ship.resume_watch(self.workspace)
+        _start_ci_watch_if_due(self.workspace)
+
     def lost_branch(self, container: str) -> str:
         return ship.lost_branch(self.workspace, container)
 

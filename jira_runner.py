@@ -150,6 +150,8 @@ class Engine:
                                            switched mid-build); "" if they were not
     merged_pr(key) -> dict                the merged pull request titled for this
                                            subtask ({url, sha}); {} if there is none
+    rewatch() -> None                      put a stalled ship back on the CI gate
+                                           (`!ship watch`), so it is polled afresh
     """
     workspace = ""
 
@@ -164,6 +166,9 @@ class Engine:
 
     def merged_pr(self, key: str) -> dict:
         return {}
+
+    def rewatch(self) -> None:
+        pass
 
 
 def unit_plan(story: dict, subtasks: list) -> list:
@@ -502,6 +507,16 @@ class StoryRun:
         marker = self.engine.read_marker() or {}
         if resume and marker.get("state") in (S_CHECKS, S_BASE, S_FAILED, S_FIXING, S_STALLED):
             self.engine.note(f"⏯️ {key}: resuming at the CI gate.")
+            if marker.get("state") == S_STALLED:
+                # A stall is the gate's verdict at the time, and a stalled ship
+                # is never polled again. Re-running `!jira` is a person saying
+                # they dealt with it - on 2026-12-06 GitHub refused the merge
+                # (branch behind base), the person merged it by hand, and the
+                # re-run stopped within a second on the stale verdict. Put it
+                # back on the gate, as `!ship watch` does: the next poll sees a
+                # hand merge and goes on to base CI, or stalls again if nothing
+                # changed.
+                self.engine.rewatch()
             # A re-run is a person deciding to try again, so it gets the full
             # allowance of fix rounds. Counting the ones the stopped run spent
             # made `!jira` on a story stopped for "still failing after N fix
