@@ -944,6 +944,28 @@ def test_a_branch_behind_its_base_is_updated_and_rechecked():
     check("then merges", state == ship.STATE_AWAITING_BASE, state)
 
 
+def test_an_update_github_has_not_applied_yet_is_waited_for():
+    """KAN-341, veriform-ui PR #410, 2026-12-07: update-branch was accepted and
+    GitHub made the merge commit in the same second, but the next read still
+    showed the old head. The gate stalled and told Jira nothing was merged."""
+    with FakeGh() as gh:
+        w = shipped(gh)
+        head = w.head()
+        new = "c" * 40
+        gh.script("pr view", pr_view(head, [check_run()]), {"headRefOid": head},
+                  {"headRefOid": new}, pr_view(new, [check_run()]))
+        gh.script("pr merge", STALE, {"out": "merged\n", "err": "", "code": 0})
+        gh.script("api -X PUT", {"out": "{}", "err": "", "code": 0})
+        sleep, ship.time.sleep = ship.time.sleep, lambda s: None
+        try:
+            state = ship.advance(w.root)
+        finally:
+            ship.time.sleep = sleep
+        marker = ship.read_marker(w.root)
+    check("still waiting on CI", state == ship.STATE_AWAITING_CHECKS, state)
+    check("now on the updated head", marker["head_sha"] == new, marker.get("head_sha"))
+
+
 def test_a_base_that_keeps_moving_stalls_after_the_limit():
     with FakeGh() as gh:
         w = shipped(gh)

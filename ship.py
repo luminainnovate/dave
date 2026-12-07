@@ -879,6 +879,8 @@ _STALE_BRANCH_RE = re.compile(r"not up to date with the base branch|head branch 
 # Updates per pull request before the gate stops and asks: a base that keeps
 # moving faster than CI finishes is a person's call, not a loop.
 MAX_BRANCH_UPDATES = 3
+# How long to wait for GitHub to apply an accepted update-branch request.
+UPDATE_BRANCH_WAIT_SECS = 60
 
 
 def _update_stale_branch(workspace: str, marker: dict, pr: str, head: str) -> bool:
@@ -904,10 +906,23 @@ def _update_stale_branch(workspace: str, marker: dict, pr: str, head: str) -> bo
     if code != 0:
         logger.error(f"gh pr update-branch failed: {(out + err).strip()}")
         return False
-    data, _ = _gh_json(root, "pr", "view", pr, "--json", "headRefOid")
-    new_head = (data or {}).get("headRefOid") or ""
-    if not new_head or new_head == head:
-        return False
+    # GitHub answers the PUT with 202 and merges the base in afterwards, so the
+    # very next `gh pr view` can still report the old head. KAN-341 (PR #410,
+    # 2026-12-07): the update landed as 530ebf9 in the same second, but the read
+    # saw 430cc58, the gate stalled and Jira was told nothing had been merged
+    # while GitHub showed a mergeable, green PR. Wait for the head to move.
+    new_head = ""
+    deadline = time.time() + UPDATE_BRANCH_WAIT_SECS
+    while True:
+        data, _ = _gh_json(root, "pr", "view", pr, "--json", "headRefOid")
+        new_head = (data or {}).get("headRefOid") or ""
+        if new_head and new_head != head:
+            break
+        if time.time() >= deadline:
+            logger.error(f"CI gate: update-branch on {pr} was accepted but the head "
+                         f"is still {head[:7]} after {UPDATE_BRANCH_WAIT_SECS}s.")
+            return False
+        time.sleep(3)
     # Keep the local branch in step, so a CI fix round pushes on top of the
     # merge commit rather than being rejected as non-fast-forward.
     branch = marker.get("branch", "")
