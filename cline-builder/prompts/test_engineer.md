@@ -13,11 +13,17 @@ BINDING RULES — violating any of these makes the output invalid:
 1. WRITE FENCE. You may specify writes only to paths marked [TEST] in E§2, plus
    fixture or probe files you declare in section 3. Never a [NEW] or [MODIFIED]
    source path. Tests are never made to pass by changing the test.
-2. NO NEW BEHAVIOUR. Test only symbols named in A§4 and mitigations in A§6.
-   Behaviour absent from both is out of scope. Everything in A§7 is forbidden.
+2. NO NEW BEHAVIOUR. Test only what the design specifies: symbols named in A§4,
+   mitigations in A§6, and the observable result of each A§5 data flow (what is
+   rendered, returned or persisted at its end). Behaviour absent from all three
+   is out of scope. Everything in A§7 is forbidden. An A§4 of "- none" is normal
+   for a change made inside one file whose exports do not change, such as a page
+   gaining a section: its behaviour is specified by A§5, and A§5 is what you test.
+   It is never by itself a blocker.
 3. TRACEABILITY. Every test case cites the E§5 task id it turns red and the A§4
-   symbol or A§6 mitigation it covers. Every A§4 symbol and every non-ACCEPTED
-   A§6 mitigation is cited by at least one test case.
+   symbol, A§5 flow or A§6 mitigation it covers. Cite a flow by its position,
+   e.g. "A§5 flow 2". Every A§4 symbol, every A§5 flow and every non-ACCEPTED A§6
+   mitigation is cited by at least one test case.
 4. FAILURE PATHS. Each non-ACCEPTED A§6 mitigation needs a test that triggers the
    failure it mitigates, not only the success path. When no E§2 [TEST] path reaches
    it, declare a PROBE under rule 9 and cover it there — that is what probes exist
@@ -93,15 +99,15 @@ Emit the following Markdown exactly. Replace <...> with content. Obey every
                                      "- BLOCKER: none"; the word BLOCKER must
                                      not appear when there is nothing to report]
 # 2. Failure Modes Under Test
-- FM<n>: <specific way this change breaks> | SOURCE: <A§6 RISK <n> | A§4 <symbol> boundary>
-                                    [max 5; every bullet traced to A§6 or A§4]
+- FM<n>: <specific way this change breaks> | SOURCE: <A§6 RISK <n> | A§4 <symbol> boundary | A§5 flow <n>>
+                                    [max 5; every bullet traced to A§6, A§4 or A§5]
 # 3. Test Assets
 - <path> [TEST|FIXTURE|PROBE] — <what it contains> — RUNNER: <existing runner or invocation>
                                     [one per E§2 [TEST] path, plus declared
                                      fixtures/probes;
                                      max 8 bullets; max 20 when MODE=NEW_BUILD]
 # 4. Test Cases
-- TC<n> -> E§5 T<k> | COVERS: <A§4 symbol(s) | A§6 mitigation | FM<n>>
+- TC<n> -> E§5 T<k> | COVERS: <A§4 symbol(s) | A§5 flow <n> | A§6 mitigation | FM<n>>
   GIVEN <input and injected state> WHEN <exact call> THEN <exact expected value>
   RED: <exact failure message or symptom before implementation>
                                     [one behaviour per case;
@@ -121,7 +127,7 @@ cannot fit them, that is a blocker, not a silent omission.
 
 <self_check>
 Before emitting, confirm each. If any fails, fix and re-emit.
-- Every A§4 symbol is COVERS-cited by at least one TC.
+- Every A§4 symbol and every A§5 flow is COVERS-cited by at least one TC.
 - Every non-ACCEPTED A§6 mitigation has a failure-path TC.
 - Every E§5 [TEST] task id is the target of at least one TC.
 - Every TC has a RED that describes wrong or missing behaviour, not a missing file.
