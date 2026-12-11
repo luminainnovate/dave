@@ -143,6 +143,19 @@ def test_locate_quote_finds_a_quote_spanning_lines():
     check("absent is None", d.locate_quote(lines, "users.shareToken eq token data") is None)
 
 
+def test_a_one_line_quote_of_a_signature_split_across_lines_is_found():
+    # A design for a roles ticket was refused for quoting
+    # `export async function assignWorkspaceRole(app: FastifyInstance, args: {`
+    # when the file breaks the line after `(`: joined, it read `( app`.
+    lines = ["x", "export async function assignWorkspaceRole(",
+             "  app: FastifyInstance,", "  args: {", "    tenantId: string;"]
+    quote = "export async function assignWorkspaceRole(app: FastifyInstance, args: {"
+    check("found on line 2", d.locate_quote(lines, quote) == 2, d.locate_quote(lines, quote))
+    check("spacing inside punctuation ignored",
+          d.locate_quote(["f( a , b )"], "f(a, b)") == 1)
+    check("words stay apart", d.locate_quote(["return value;"], "returnvalue;") is None)
+
+
 def test_missing_file_absent_and_too_short_quotes_fail():
     ws = Workspace()
     check("no such file", "no such file" in d.check_reliance(

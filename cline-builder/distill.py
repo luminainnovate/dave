@@ -2552,9 +2552,16 @@ def parse_reliances(document: str) -> list:
 
 
 def _normalise_quote(text: str) -> str:
-    """Whitespace and quote style folded, case kept: code is case-sensitive."""
+    """
+    Whitespace and quote style folded, case kept: code is case-sensitive.
+
+    Whitespace next to punctuation is dropped, and only whitespace between two
+    words survives (as one space). Lines are joined with a space, so a
+    signature split after `(` reads `f( app: T` in the file while the model
+    quotes it on one line as `f(app: T`; a design was refused for exactly that.
+    """
     text = text.replace("“", '"').replace("”", '"').replace("‘", "'").replace("’", "'")
-    return " ".join(text.split())
+    return re.sub(r"\s*([^\w\s])\s*", r"\1", " ".join(text.split()))
 
 
 def _read_lines(project_dir: str, path: str):
