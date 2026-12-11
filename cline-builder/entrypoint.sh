@@ -1339,7 +1339,7 @@ assert_cline_ctx() {
             if [ "$CLINE_PROVIDER" = "vllm" ]; then
                 echo "    The build agent has no model to talk to. vLLM is resident and"
                 echo "    externally managed - the orchestrator neither starts nor stops it:"
-                echo "      cd qwen-serving && docker compose --profile single up -d"
+                echo "      cd HyperQwen/qwen4 && docker compose up -d"
             else
                 echo "    The build agent has no model to talk to. Check that the orchestrator"
                 echo "    is running and that its VRAM sweep has not just killed the server."
@@ -1388,9 +1388,9 @@ assert_cline_ctx() {
             echo "    it runs off the end of ${actual}. The build would spend its iteration"
             echo "    budget and die on 'maximum output token limit' with nothing written."
             if [ "$CLINE_PROVIDER" = "vllm" ]; then
-                echo "    Raise MAX_LEN in qwen-serving/.env above ${CLINE_ASSUMED_CTX} and"
+                echo "    Raise MML in HyperQwen/qwen4/.env above ${CLINE_ASSUMED_CTX} and"
                 echo "    recreate the container. Mind the KV pool: it is pinned by bytes"
-                echo "    (KV_MEM in single-user/start_qwen.sh), so past its capacity vLLM"
+                echo "    (KVM in the same .env), so past its capacity vLLM"
                 echo "    refuses to boot rather than serving a smaller window."
             else
                 echo "    Raise LLAMACPP_SERVER_CTX in orchestrator.py to at least"
