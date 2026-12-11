@@ -1,38 +1,38 @@
 {
     "models": {
         "architect": {
-            "model": "qwen3.8-27b",
+            "model": "qwen4",
             "provider": "vllm",
             "base_url": "http://host.docker.internal:18020",
             "reasoning": "low"
         },
         "bugfix": {
-            "model": "qwen3.8-27b",
+            "model": "qwen4",
             "provider": "vllm",
             "base_url": "http://host.docker.internal:18020",
             "_reasoning_help": "medium, not xhigh. At xhigh on a ~70k-token evidence payload this pass spent its ENTIRE output cap on thinking - measured at exactly 12288 tokens, the cap - and was cut off before it finished writing the document. Section 2 sits near the top, so the harness reported 'section 2 declared no COMMAND' and burned every retry on the same wall. The reserve now scales with the level, which makes xhigh survivable, but medium is what this pass actually needs: it is tracing a payload through four files, not solving a research problem.",
             "reasoning": "low"
         },
         "engineer": {
-            "model": "qwen3.8-27b",
+            "model": "qwen4",
             "provider": "vllm",
             "base_url": "http://host.docker.internal:18020",
             "reasoning": "off"
         },
         "test_engineer": {
-            "model": "qwen3.8-27b",
+            "model": "qwen4",
             "provider": "vllm",
             "base_url": "http://host.docker.internal:18020",
             "reasoning": "low"
         },
         "safety": {
-            "model": "qwen3.8-27b",
+            "model": "qwen4",
             "provider": "vllm",
             "base_url": "http://host.docker.internal:18020",
             "reasoning": "low"
         },
         "cline": {
-            "model": "qwen3.8-27b",
+            "model": "qwen4",
             "provider": "vllm",
             "base_url": "http://host.docker.internal:18020",
             "reasoning": "low"

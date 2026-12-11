@@ -57,11 +57,11 @@ logger = logging.getLogger("Bob-Orchestrator")
 #     "base_url": "http://localhost:8081",
 # }
 #
-# The vLLM expert (../qwen-serving), and the reason its lifecycle looks nothing
+# The vLLM expert (../HyperQwen/qwen4), and the reason its lifecycle looks nothing
 # like llama.cpp's: vLLM preallocates against GPU_UTIL and holds that VRAM for
 # the container's whole life. There is no cheap unload. So this provider is
 # RESIDENT - the orchestrator never starts or stops it, it only checks that it
-# is up. `docker compose --profile single up -d` in qwen-serving owns it, and
+# is up. `docker compose up -d` in HyperQwen/qwen4 owns it, and
 # the card is its for as long as it runs.
 #
 # The consequence to know about: ComfyUI and the build pipeline can no longer
@@ -69,7 +69,7 @@ logger = logging.getLogger("Bob-Orchestrator")
 # ComfyUI holds, but the ~20 GB under vLLM stays put. If you need the card for
 # something else, stop the container.
 EXPERT_CONFIG = {
-    "model": "qwen3.8-27b",          # --served-model-name in qwen-serving's start scripts
+    "model": "qwen4",                # --served-model-name in HyperQwen/qwen4/serve.sh
     "provider": "vllm",
     "base_url": "http://localhost:18020",
 }
@@ -748,8 +748,8 @@ async def _vllm_sleep(config: dict) -> bool:
             logger.warning(
                 f"vLLM: /sleep returned HTTP {resp.status_code} for {model}. VRAM was "
                 f"NOT released. If this is a 404 the server was started without "
-                f"--enable-sleep-mode (set it and VLLM_SERVER_DEV_MODE=1 in "
-                f"qwen-serving/.env)."
+                f"--enable-sleep-mode (add it to SERVE_ARGS and set VLLM_SERVER_DEV_MODE=1 in "
+                f"HyperQwen/qwen4/.env)."
             )
             return False
         # Trust the endpoint's own state rather than the 200: the sleep call is
@@ -826,7 +826,7 @@ async def _await_vllm_ready(config: dict):
             logger.error(
                 f"vLLM: no server at {base_url} ({e}). This provider is resident and "
                 f"externally managed - start it with: "
-                f"cd ../qwen-serving && docker compose --profile single up -d"
+                f"cd ../HyperQwen/qwen4 && docker compose up -d"
             )
             raise RuntimeError(f"vLLM backend unreachable at {base_url}") from e
 
@@ -2012,7 +2012,7 @@ async def shutdown_expert():
         else:
             logger.warning(
                 "VRAM Cleanup: vLLM expert did NOT sleep - its VRAM is still held. "
-                "To release it fully: cd ../qwen-serving && docker compose --profile single down"
+                "To release it fully: cd ../HyperQwen/qwen4 && docker compose down"
             )
     return JSONResponse(content={"status": "ok", "processes_killed": killed_count})
 
