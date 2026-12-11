@@ -79,6 +79,11 @@ EXCLUDED_FILES = (".build_complete", ".clinerules")
 ADD_BATCH = 500
 
 MAX_TITLE_CHARS = 72
+# A fix round's push is retried before the round is called a failure. The one
+# failure seen in practice (2026-12-10) left a passing fix committed and never
+# pushed, and a dry run from the same checkout worked the next morning: a
+# transient refusal, not a standing one. Seconds to wait before each retry.
+PUSH_RETRY_DELAYS = (5.0, 20.0)
 
 # How many files to name in chat before summarising. A build touching 200 files
 # should not push its own offer off the screen.
@@ -2544,6 +2549,10 @@ def _still_red(marker: dict) -> str:
 
 
 def _fix_did_not_land(workspace: str, marker: dict, headline: str, detail: str) -> str:
+    # The notice is replaced by the next one, so the reason is also kept where
+    # it survives: a fix round that could not push left no trace of why.
+    logger.warning(f"Ship: {headline} {_one_line(detail, 400)}")
+    record_event(workspace, f"⚠️ {headline} {_one_line(detail, 300)}")
     summary = (marker.get("failure") or {}).get("summary", "")
     plan = (marker.get("fix") or {}).get("issues")
     notice = "\n".join([
@@ -2711,6 +2720,33 @@ def fix_build_finished(workspace: str) -> str:
     return _finish_fix_queue(workspace, marker)
 
 
+def _push_with_retry(root: str, branch: str) -> None:
+    """`git push -u origin <branch>`, retried; raises the last error."""
+    for attempt, delay in enumerate((*PUSH_RETRY_DELAYS, None), start=1):
+        try:
+            _git(root, "push", "-u", "origin", branch, check=True)
+            return
+        except RuntimeError as e:
+            logger.warning(f"Ship: push of {branch} failed (attempt {attempt} of "
+                           f"{len(PUSH_RETRY_DELAYS) + 1}): {_one_line(str(e), 400)}")
+            if delay is None:
+                raise
+            time.sleep(delay)
+
+
+def _unpushed_commits(root: str, branch: str) -> int:
+    """
+    How many commits `branch` has that origin's copy of it does not.
+
+    Fetched first, so a stale tracking ref does not count commits that did
+    reach the remote. A branch origin does not have counts as 0: there is no
+    pull request for its commits to be stranded from.
+    """
+    _git(root, "fetch", "-q", "origin", branch)
+    code, out = _git(root, "rev-list", "--count", f"refs/remotes/origin/{branch}..refs/heads/{branch}")
+    return int(out) if code == 0 and out.isdigit() else 0
+
+
 def _finish_fix_queue(workspace: str, marker: dict) -> str:
     """Push what this round fixed, and hand it to CI."""
     root = os.path.abspath(workspace)
@@ -2721,7 +2757,18 @@ def _finish_fix_queue(workspace: str, marker: dict) -> str:
     fixed = [i for i in issues if i["status"] == ISSUE_FIXED]
     kept = [f"`{i['diff']}`" for i in issues if i.get("diff")]
 
-    if not fixed:
+    # Fix commits an earlier round made and never pushed (its push failed).
+    # The next round's builds start from them, so the build that finds the
+    # issue already fixed changes nothing and the round is "unchanged" - and
+    # without this, a round that fixed nothing pushed nothing, stranding them
+    # for good: CI kept judging the old head while every later round built on
+    # a tree it had never seen. They passed their own round's gates, so they
+    # go to CI now, as they would have had that push worked.
+    stranded = 0
+    if scope == "pr" and _current_branch(root) == marker.get("branch"):
+        stranded = _unpushed_commits(root, marker["branch"])
+
+    if not fixed and not stranded:
         return _fix_did_not_land(
             workspace, marker,
             f"None of this round's {len(issues)} issue(s) was fixed.",
@@ -2730,7 +2777,7 @@ def _finish_fix_queue(workspace: str, marker: dict) -> str:
 
     branch = fix.get("branch") or _current_branch(root)
     try:
-        _git(root, "push", "-u", "origin", branch, check=True)
+        _push_with_retry(root, branch)
     except RuntimeError as e:
         return _fix_did_not_land(workspace, marker, "The fixes could not be pushed.",
                                  f"> {_one_line(str(e), 400)}")
@@ -2741,9 +2788,14 @@ def _finish_fix_queue(workspace: str, marker: dict) -> str:
     if scope == "pr":
         head = _head_sha(root)
         _await_checks(marker, marker.get("pr_url", ""), head)
-        marker.update({"announced": False, "notice": "\n".join([
+        headline = (
             f"🔁 **{len(fixed)} of {len(issues)} issue(s) fixed and pushed to "
-            f"{_pr_label(marker)} as `{head[:7]}` — waiting for CI.**", "",
+            f"{_pr_label(marker)} as `{head[:7]}` — waiting for CI.**" if fixed else
+            f"🔁 **This round changed nothing, but {stranded} earlier fix commit(s) had never "
+            f"reached {_pr_label(marker)}. Pushed them as `{head[:7]}` — waiting for CI.**")
+        record_event(workspace, headline.replace("**", ""))
+        marker.update({"announced": False, "notice": "\n".join([
+            headline, "",
             plan, "",
             *([f"Failed attempts are kept: {', '.join(kept)}.", ""] if kept else []),
             f"It merges only once every check on `{head[:7]}` passes. {tail}", "",
