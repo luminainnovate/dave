@@ -1459,6 +1459,104 @@ def test_a_round_that_fixed_nothing_pushes_nothing():
     check("nothing pushed", remote == head)
 
 
+def _refuse_pushes(w, times):
+    """Make origin reject the next `times` pushes (-1: every push), as GitHub can."""
+    hook = os.path.join(w.origin.name, "hooks", "pre-receive")
+    count = os.path.join(w.origin.name, "refusals")
+    with open(count, "w") as f:
+        f.write(str(times))
+    with open(hook, "w") as f:
+        f.write("#!/bin/sh\n"
+                f"n=$(cat {count})\n"
+                '[ "$n" = 0 ] && exit 0\n'
+                f'[ "$n" -gt 0 ] && echo $((n - 1)) > {count}\n'
+                'echo "remote refused: try again later" >&2\n'
+                "exit 1\n")
+    os.chmod(hook, 0o755)
+
+
+def _no_push_delays():
+    saved = ship.PUSH_RETRY_DELAYS
+    ship.PUSH_RETRY_DELAYS = (0.0, 0.0)
+    return saved
+
+
+def test_a_round_that_finds_an_earlier_unpushed_fix_pushes_it():
+    """
+    An earlier round committed a passing fix and its push failed. The next
+    round's builds start on that commit, find nothing left to fix and change
+    nothing - which used to push nothing, stranding the fix while CI kept
+    judging the old head.
+    """
+    with FakeGh() as gh:
+        w, _ = queued(gh)
+        pr_head = w.head()
+        w.write("Backend/src/routes/attestations.ts", "fixed last round\n")
+        git(w.root, "commit", "-qam", "Fix CI: an earlier round's fix")
+        stranded = w.head()
+        marker = ship.read_marker(w.root)
+        marker["fix"]["start_sha"] = stranded
+        ship._save_marker(w.root, marker)
+        for _ in range(4):
+            state = finish_issue(w)
+    issues = ship.read_marker(w.root)["fix"]["issues"]
+    remote = git(w.root, "ls-remote", "origin", "agent/build-1700000000").stdout.split()[0]
+    check("every issue was unchanged", all(i["status"] == "unchanged" for i in issues), issues)
+    check("but the round goes back to CI", state == ship.STATE_AWAITING_CHECKS, state)
+    check("with the stranded fix pushed", remote == stranded != pr_head, (remote, stranded))
+    check("waiting on that head", ship.read_marker(w.root)["head_sha"] == stranded)
+    notice = ship.pending_offer(w.root)
+    check("and the user is told why", notice and "had never reached" in notice, notice)
+
+
+def test_a_round_with_nothing_unpushed_still_pushes_nothing():
+    with FakeGh() as gh:
+        w, _ = queued(gh)
+        head = w.head()
+        for _ in range(4):
+            state = finish_issue(w)
+    remote = git(w.root, "ls-remote", "origin", "agent/build-1700000000").stdout.split()[0]
+    check("back to waiting for approval", state == ship.STATE_CI_FAILED, state)
+    check("nothing pushed", remote == head)
+
+
+def test_a_refused_push_is_retried():
+    saved = _no_push_delays()
+    try:
+        with FakeGh() as gh:
+            w, _ = queued(gh)
+            _refuse_pushes(w, 2)
+            finish_issue(w, {"Backend/src/routes/attestations.ts": "fixed\n"})
+            for _ in range(3):
+                state = finish_issue(w, passed=False)
+    finally:
+        ship.PUSH_RETRY_DELAYS = saved
+    remote = git(w.root, "ls-remote", "origin", "agent/build-1700000000").stdout.split()[0]
+    check("pushed on the third attempt", remote == w.head(), (remote, w.head()))
+    check("and back on the gate", state == ship.STATE_AWAITING_CHECKS, state)
+
+
+def test_a_push_that_keeps_failing_says_why_where_it_lasts():
+    saved = _no_push_delays()
+    try:
+        with FakeGh() as gh:
+            w, _ = queued(gh)
+            head = w.head()
+            _refuse_pushes(w, -1)
+            finish_issue(w, {"Backend/src/routes/attestations.ts": "fixed\n"})
+            for _ in range(3):
+                state = finish_issue(w, passed=False)
+    finally:
+        ship.PUSH_RETRY_DELAYS = saved
+    remote = git(w.root, "ls-remote", "origin", "agent/build-1700000000").stdout.split()[0]
+    check("the round failed", state == ship.STATE_CI_FAILED, state)
+    check("nothing reached the PR", remote == head)
+    with open(os.path.join(w.ctx, "build_events.jsonl")) as f:
+        events = f.read()
+    check("the reason is in the build events, not only the notice",
+          "could not be pushed" in events and "remote refused" in events, events[-600:])
+
+
 def test_an_error_code_leads_to_the_code_that_raises_it():
     w = Workspace()
     w.write("Backend/src/routes/attestations.ts",
