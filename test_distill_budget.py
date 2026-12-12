@@ -200,6 +200,22 @@ def test_a_zero_budget_survey_says_so_instead_of_returning_silently():
 # blocker_targets / round accounting
 # ---------------------------------------------------------------------------
 
+def test_an_architect_ending_in_a_bare_block_heading_is_blocked():
+    """KAN-382: "# BLOCK" (not "# BLOCKED") went downstream as the design."""
+    d = _distill()
+    doc = ("# Distillation Intermediate: Architect\n\n# BLOCK\n"
+           "- `Backend/src/routes/members.ts` — need the current response bodies.\n"
+           "- `Backend/src/db/schema.ts` — need `tenantMemberRoles` columns.\n")
+    got = d.detect_blockers(doc)
+    check("both requests are blockers", len(got) == 2, got)
+    check("naming the files", any("Backend/src/routes/members.ts" in b for b in got)
+          and any("Backend/src/db/schema.ts" in b for b in got), got)
+    check("BLOCKED still is", d.detect_blockers("# BLOCKED\n- no spec\n") == ["no spec"])
+    for heading in ("# BLOCKERS", "# 1. Blockers", "# Blocking calls", "## BLOCK"):
+        check(f"{heading!r} is not", d.detect_blockers(f"{heading}\n- something\n") == [],
+              d.detect_blockers(f"{heading}\n- something\n"))
+
+
 def test_blocker_targets_reads_what_the_pass_asked_for():
     d = _distill()
     check("path::symbol form",

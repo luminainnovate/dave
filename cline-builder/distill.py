@@ -926,7 +926,11 @@ def _tail_with_marker(text: str, max_chars: int, resolved: int) -> str:
 # the pass says it needs, and if it still cannot proceed, stop before writing
 # .clinerules rather than spending hours implementing a refusal.
 
-_ARCHITECT_BLOCKED_RE = re.compile(r"^#\s*BLOCKED\b", re.MULTILINE)
+# "# BLOCK" too: KAN-382's architect wrote that, listing the two files it
+# needed. Unrecognised, it was assembled as the design and both later passes
+# blocked on a specification that did not exist, when the files it asked for
+# were in the workspace. "# BLOCKERS" and "# 1. Blockers" are not this shape.
+_ARCHITECT_BLOCKED_RE = re.compile(r"^#\s*BLOCK(?:ED)?[ \t]*$|^#\s*BLOCKED\b", re.MULTILINE)
 _BLOCKER_LINE_RE = re.compile(r"^\s*-\s*BLOCKER:\s*(.+)$", re.MULTILINE)
 
 # A pass with nothing to report is told to emit "- none", but the only line shape

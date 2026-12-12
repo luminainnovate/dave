@@ -881,6 +881,13 @@ def _open_pull_request(root: str, title: str, body: str, branch: str, base: str)
 # with the base and the base has moved since the PR was opened.
 _STALE_BRANCH_RE = re.compile(r"not up to date with the base branch|head branch is out of date"
                               r"|branch is behind", re.I)
+# GitHub answers a merge with "the base branch policy prohibits the merge" for
+# a few seconds after the last required check finishes, while it recomputes
+# the pull request's merge state (KAN-379, veriform-ui PR #443: refused 3s
+# after `test` passed, mergeable a minute later). The gate retries on its next
+# polls before calling it a refusal.
+_MERGE_POLICY_RE = re.compile(r"base branch policy prohibits the merge", re.I)
+MERGE_POLICY_RETRIES = 3
 # Updates per pull request before the gate stops and asks: a base that keeps
 # moving faster than CI finishes is a person's call, not a loop.
 MAX_BRANCH_UPDATES = 3
@@ -1123,6 +1130,14 @@ _SOURCE_PATH_RE = re.compile(
     r"\.(?:ts|tsx|js|jsx|mjs|cjs|py|go|rs|rb|java|kt|sql|vue|svelte|css|scss))\b")
 MAX_FILES_INVOLVED = 15
 
+# A runner's own verdict on a run whose tests all passed: vitest under
+# TEST_STRICT fails the job when any test skipped, and says so in one
+# "[strict]" line followed by "  - <file> > <test>" items. None of it matches
+# _ERROR_LINE_RE, so the record listed the noise above it instead (KAN-384,
+# veriform-ui PR #448: two fix rounds spent on stderr chatter while the cause,
+# a skipped probe, sat unread).
+_VERDICT_RE = re.compile(r"^\[strict\]|\bno tests? may (?:skip|be skipped)\b", re.I)
+_VERDICT_ITEM_RE = re.compile(r"^\s*[-*]\s+\S")
 _ERROR_NOISE_RE = re.compile(r"^(?:stdout|stderr) \||^[✓√]\s|^\{\s*\"")
 _RUNNER_CHECKOUT_RE = re.compile(r"/home/runner/work/[^/\s]+/[^/\s]+/")
 
@@ -1226,6 +1241,7 @@ def _await_checks(marker: dict, url: str, head: str) -> None:
         "head_sha": head,
         "since": time.time(),
         "notice": None,
+        "merge_policy_refusals": 0,
         # The reply to `!ship confirm` (or the fix notice) says it all already.
         "announced": True,
     })
@@ -1406,6 +1422,15 @@ def _advance_checks(workspace: str, marker: dict) -> None:
     if not merged and _STALE_BRANCH_RE.search(merge_error or ""):
         if _update_stale_branch(workspace, marker, str(pr), head):
             return
+    if not merged and _MERGE_POLICY_RE.search(merge_error or ""):
+        refusals = int(marker.get("merge_policy_refusals", 0) or 0)
+        if refusals < MERGE_POLICY_RETRIES:
+            marker["merge_policy_refusals"] = refusals + 1
+            _save_marker(workspace, marker)
+            logger.info(f"CI gate: {_pr_label(marker)} refused by the base branch policy "
+                        f"with every check passed; trying again on the next poll "
+                        f"({refusals + 1}/{MERGE_POLICY_RETRIES}).")
+            return
     if not merged:
         _stall(workspace, marker, "CI passed, but GitHub refused the merge.",
                f"Every check on `{head[:7]}` passed. Nothing was merged.", merge_error)
@@ -1529,9 +1554,19 @@ def _step_summary(lines: list) -> dict:
             break
 
     errors, seen, current_file = [], set(), ""
+    verdicts, in_verdict = [], False
     for line in lines:
         if line.startswith(("##[group]", "##[endgroup]")):
             continue
+        cleaned = _RUNNER_CHECKOUT_RE.sub("", line).strip()
+        if _VERDICT_RE.search(cleaned):
+            verdicts.append(cleaned)
+            in_verdict = True
+            continue
+        if in_verdict and _VERDICT_ITEM_RE.match(line):
+            verdicts.append(cleaned)
+            continue
+        in_verdict = False
         header = _FILE_HEADER_RE.match(line.strip())
         if header:
             current_file = header.group("path")
@@ -1576,8 +1611,12 @@ def _step_summary(lines: list) -> dict:
     # The cap keeps the last lines, where the summary ("✖ 674 problems", the
     # exit code) is - but the count is kept, so the record never reads as if
     # the 15 shown were all there is.
-    return {"command": command, "errors": errors[-MAX_ERROR_LINES:],
-            "error_count": len(errors), "tail": tail[-MAX_TAIL_LINES:],
+    # A verdict goes first and is never capped away: it is the cause.
+    verdicts = verdicts[:MAX_ERROR_LINES]
+    room = MAX_ERROR_LINES - len(verdicts)
+    kept = errors[-room:] if room else []
+    return {"command": command, "errors": verdicts + kept,
+            "error_count": len(verdicts) + len(errors), "tail": tail[-MAX_TAIL_LINES:],
             "test_files": {f: ls[:MAX_ERROR_LINES] for f, ls in by_test.items()},
             "test_paths": {f: _paths_in([f] + paths_by_test.get(f, [])) for f in by_test},
             "files": _paths_in(errors + tail)}
@@ -2842,6 +2881,31 @@ def fix_launch_failed(workspace: str, reply: str) -> None:
 # Commands
 # -----------------------------------------------------------------------------
 
+def _pushed_head(root: str, branch: str, reported: str) -> str:
+    """
+    The head `!ship watch` should adopt: what GitHub reports, unless a push it
+    has not caught up with yet is plainly newer.
+
+    GitHub's pull request API lags a push by a second or two. KAN-384: a fix
+    was pushed, `!ship watch` ran straight after, adopted the old head, read
+    its old red checks and sent the run into another fix round. When the local
+    branch is exactly what origin holds and the reported head is an ancestor
+    of it, the report is stale, and the local head is the one to wait on. A
+    head pushed by someone else is not an ancestor of ours, so it is adopted
+    as reported.
+    """
+    if not branch or not reported:
+        return reported
+    code, out = _git(root, "ls-remote", "origin", f"refs/heads/{branch}")
+    remote = out.split()[0] if code == 0 and out.strip() else ""
+    code, local = _git(root, "rev-parse", f"refs/heads/{branch}")
+    local = local.strip() if code == 0 else ""
+    if not remote or remote != local or remote == reported:
+        return reported
+    code, _ = _git(root, "merge-base", "--is-ancestor", reported, remote)
+    return remote if code == 0 else reported
+
+
 def resume_watch(workspace: str) -> str:
     """
     `!ship watch` — put a stalled or hand-fixed ship back on the gate.
@@ -2871,7 +2935,8 @@ def resume_watch(workspace: str) -> str:
                          "--json", "headRefOid,url")
     if data is None:
         return f"❌ **Could not read {_pr_label(marker)} from GitHub.**\n\n> {_one_line(err, 400)}"
-    _await_checks(marker, data.get("url") or marker.get("pr_url", ""), data.get("headRefOid", ""))
+    head = _pushed_head(root, marker.get("branch", ""), data.get("headRefOid", ""))
+    _await_checks(marker, data.get("url") or marker.get("pr_url", ""), head)
     _save_marker(workspace, marker)
     return (f"👀 **Waiting for CI on {_pr_label(marker)} again**, at "
             f"`{marker['head_sha'][:7]}`. It merges only once every check passes.")

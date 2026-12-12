@@ -700,6 +700,31 @@ def test_test_runner_chatter_is_not_reported_as_an_error():
     check("and its assertion", "AssertionError: expected 404 to be 200" in errors, errors)
 
 
+def test_a_strict_skip_verdict_leads_the_record():
+    """KAN-384, veriform-ui PR #448: every test passed, the job failed on the
+    "[strict]" verdict, and the record listed only stderr chatter above it."""
+    chatter = [f"[api-limits] checkRateLimit failed (fail-open): Error: ECONNREFUSED {i}"
+               for i in range(30)]
+    log = step_log("backend", "Backend test suite", "npm run test:coverage", chatter + [
+        " Test Files  267 passed | 1 skipped (268)",
+        "      Tests  3562 passed | 1 skipped (3563)",
+        "[strict] TEST_STRICT is set, so no test may skip. 1 did:",
+        "  - test/probes/recruiter-fga-tuples.probe.test.ts > recruiter FGA tuples > backfill",
+        " % Coverage report from v8",
+        "Statements   : 84.42% ( 16710/19793 )",
+        "##[error]Process completed with exit code 1.",
+    ])
+    errors = ship._steps_from_log(log)[0]["errors"]
+    check("the verdict comes first", errors[0].startswith("[strict] TEST_STRICT"), errors[:3])
+    check("with the skipped test under it",
+          errors[1].startswith("- test/probes/recruiter-fga-tuples.probe.test.ts"), errors[:3])
+    check("the coverage table is not part of it", not any("Coverage" in e for e in errors[:3]))
+    check("the cap still holds", len(errors) == ship.MAX_ERROR_LINES, len(errors))
+    out = ship._causes_markdown([{"name": "ci / backend", "conclusion": "FAILURE",
+                                  "steps": ship._steps_from_log(log)}], fenced=False, max_errors=5)
+    check("and it is in what chat shows", "no test may skip" in out, out)
+
+
 def test_the_record_says_how_many_errors_were_left_out():
     step = {"job": "unit", "step": "lint", "command": "npm run lint",
             "errors": [f"e{i}" for i in range(15)], "error_count": 665, "tail": []}
@@ -827,6 +852,27 @@ def test_a_branch_moved_by_someone_else_stalls_until_adopted():
     marker = ship.read_marker(w.root)
     check("!ship watch adopts the new head",
           marker["state"] == ship.STATE_AWAITING_CHECKS and marker["head_sha"] == "f" * 40, marker)
+
+
+def test_watch_straight_after_our_own_push_adopts_the_push():
+    """KAN-384: a fix was pushed and `!ship watch` ran a second later. GitHub
+    still reported the old head, the gate adopted it, read its old red checks
+    and started another fix round on code that was already fixed."""
+    with FakeGh() as gh:
+        w = shipped(gh)
+        old = w.head()
+        branch = ship.read_marker(w.root)["branch"]
+        with open(os.path.join(w.root, "widget.py"), "a") as f:
+            f.write("y = 2\n")
+        git(w.root, "commit", "-qam", "fix")
+        git(w.root, "push", "-q", "origin", branch)
+        new = w.head()
+        gh.script("pr view", {"out": json.dumps({"headRefOid": old,
+                                                 "url": "https://github.test/pull/1"}),
+                              "err": "", "code": 0})
+        ship.resume_watch(w.root)
+    marker = ship.read_marker(w.root)
+    check("it waits on the pushed head", marker["head_sha"] == new, (marker["head_sha"], new, old))
 
 
 def test_no_checks_and_no_workflows_never_merges():
@@ -1071,6 +1117,39 @@ def test_a_refused_merge_stalls_with_the_pr_still_open():
     check("stalled", state == ship.STATE_STALLED, state)
     check("it gives the PR url", notice and "https://github.test/pull/1" in notice, notice)
     check("and GitHub's reason", notice and "protected branch" in notice, notice)
+
+
+POLICY_REFUSAL = {"out": "", "code": 1, "err":
+                  "X Pull request luminainnovate/veriform-ui#443 is not mergeable: the base "
+                  "branch policy prohibits the merge.\n"}
+
+
+def test_a_policy_refusal_right_after_checks_pass_is_retried():
+    """veriform-ui PR #443: refused 3s after the last check passed, mergeable a
+    minute later. The run stopped on a merge that only needed asking again."""
+    with FakeGh() as gh:
+        w = shipped(gh)
+        head = w.head()
+        gh.script("pr merge", POLICY_REFUSAL, {"out": "", "code": 0})
+        gh.script("pr view", pr_view(head, [check_run()]))
+        first = ship.advance(w.root)
+        check("the first refusal waits", first == ship.STATE_AWAITING_CHECKS, first)
+        check("without a stall notice", not ship.pending_offer(w.root), ship.pending_offer(w.root))
+        second = ship.advance(w.root)
+    check("the next poll merges", second == ship.STATE_AWAITING_BASE, second)
+    check("having asked twice", len(gh.merges()) == 2, gh.merges())
+
+
+def test_a_policy_refusal_that_lasts_still_stalls():
+    with FakeGh() as gh:
+        w = shipped(gh)
+        gh.script("pr merge", POLICY_REFUSAL)
+        gh.script("pr view", pr_view(w.head(), [check_run()]))
+        states = [ship.advance(w.root) for _ in range(ship.MERGE_POLICY_RETRIES + 1)]
+    check("it waits for the retries", all(s == ship.STATE_AWAITING_CHECKS for s in states[:-1]),
+          states)
+    check("then stalls", states[-1] == ship.STATE_STALLED, states)
+    check("with GitHub's reason", "policy prohibits" in (ship.pending_offer(w.root) or ""))
 
 
 def test_a_new_build_does_not_orphan_a_ship_in_flight():
