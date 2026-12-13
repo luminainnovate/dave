@@ -156,6 +156,46 @@ def test_a_one_line_quote_of_a_signature_split_across_lines_is_found():
     check("words stay apart", d.locate_quote(["return value;"], "returnvalue;") is None)
 
 
+def test_a_sentence_from_a_wrapped_doc_comment_is_found():
+    # A design was refused for quoting "a later subtask" where the file
+    # wraps the comment after "later", so the join read "later * subtask".
+    lines = ["/**", " * Wiring this into the job, applicant and interview routes is a later",
+             " * subtask; nothing consumes it yet.", " */", "import x from 'y';"]
+    quote = "Wiring this into the job, applicant and interview routes is a later subtask"
+    check("found across a ` * ` break", d.locate_quote(lines, quote) == 2,
+          d.locate_quote(lines, quote))
+    check("found across a `//` break", d.locate_quote(
+        ["// the gate reads the", "// required checks first"],
+        "the gate reads the required checks first") == 1)
+    check("a quote with the marker still found", d.locate_quote(
+        lines, "* subtask; nothing consumes it yet.") == 3)
+    check("the closing `*/` is not eaten", d.locate_quote(
+        ["a = b */ c d e"], "a = b */ c d e") == 1)
+    check("words still stay apart", d.locate_quote(
+        [" * is a later", " * subtask"], "laters ubtask is") is None)
+
+
+def test_a_quote_with_backslash_escaped_quotes_is_found():
+    # The model wrote `relation: \"can_view_candidates\"` inside the bullet's
+    # own double quotes; the file has no backslashes.
+    lines = ["export const JOB_PERMISSIONS = {",
+             '  viewApplicants: { capability: "viewCandidates", relation: "can_view_candidates" },']
+    quote = 'viewApplicants: { capability: \\"viewCandidates\\", relation: \\"can_view_candidates\\" },'
+    check("escaped quotes unescaped", d.locate_quote(lines, quote) == 2, d.locate_quote(lines, quote))
+    check("a real escaped quote in a literal still matches as written", d.locate_quote(
+        ['const s = "say \\"hi\\" to them";'], 'const s = "say \\"hi\\" to them";') == 1)
+    ws = Workspace()
+    path = os.path.join(ws.root, "esc.ts")
+    with open(path, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    doc = ('- RELIES: `esc.ts`:1 "viewApplicants: { capability: \\"viewCandidates\\", '
+           'relation: \\"can_view_candidates\\" }," — permission to relation.')
+    rel = d.parse_reliances(doc)
+    check("the bullet parses", len(rel) == 1, rel)
+    check("and passes the check", rel and d.check_reliance(ws.root, rel[0]) == "",
+          rel and d.check_reliance(ws.root, rel[0]))
+
+
 def test_missing_file_absent_and_too_short_quotes_fail():
     ws = Workspace()
     check("no such file", "no such file" in d.check_reliance(

@@ -2580,20 +2580,45 @@ def _read_lines(project_dir: str, path: str):
         return None
 
 
+# A comment continuation marker at the start of a line: ` * `, `//`, `#`, `--`.
+_COMMENT_LEAD_RE = re.compile(r"^\s*(?:\*(?!/)|//+|#+|--)\s?")
+# A backslash-escaped quote, as a model writes one inside a "..." quote.
+_ESCAPED_QUOTE_RE = re.compile(r"\\([\"'])")
+
+
+def _quote_forms(quote: str) -> set:
+    """
+    The quote as written, and with `\\"` unescaped.
+
+    A model quoting `relation: "can_view_candidates"` inside the bullet's own
+    double quotes writes `relation: \\"can_view_candidates\\"`; the backslashes
+    are not in the file. Both forms are tried, because a quote of a string
+    literal may hold a real backslash-escaped quote.
+    """
+    forms = {_normalise_quote(quote), _normalise_quote(_ESCAPED_QUOTE_RE.sub(r"\1", quote))}
+    forms.discard("")
+    return forms
+
+
 def locate_quote(lines: list, quote: str):
     """
     The 1-based line the quote starts on, or None when the file does not hold it.
 
     Whitespace and line breaks are folded, so a quote spanning lines is found.
+    A comment wrapped across lines is also read without its leading ` * ` or
+    `//` markers, so a sentence quoted from a doc comment is found; a design
+    was refused for quoting `a later subtask` across a ` * ` line break.
     The first occurrence wins.
     """
-    want = _normalise_quote(quote)
-    if not want:
+    wants = _quote_forms(quote)
+    if not wants:
         return None
     width = RELIANCE_WINDOW_LINES
+    bare = [_COMMENT_LEAD_RE.sub("", line) for line in lines]
 
     def holds(a, b):
-        return want in _normalise_quote(" ".join(lines[a:b]))
+        texts = (_normalise_quote(" ".join(lines[a:b])), _normalise_quote(" ".join(bare[a:b])))
+        return any(want in text for want in wants for text in texts)
 
     first = next((i for i in range(len(lines)) if holds(i, i + width)), None)
     if first is None:
