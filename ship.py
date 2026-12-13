@@ -37,6 +37,7 @@ import re
 import shutil
 import subprocess
 import time
+import urllib.parse
 
 from typing import Optional
 
@@ -1067,6 +1068,10 @@ CI_DEFAULTS = {
     # How long "no checks reported" means "not registered yet" rather than "no
     # CI". GitHub takes a few seconds to attach checks to a new push.
     "ci_gate_appear_grace_secs": 120,
+    # How long a check the base branch requires may stay unreported once every
+    # check that did report has passed. Snyk once skipped a push entirely and
+    # GitHub refused the merge with only "base branch policy prohibits".
+    "ci_gate_missing_check_secs": 900,
 }
 
 # A gh call that hangs must not hang the watcher with it.
@@ -1242,6 +1247,8 @@ def _await_checks(marker: dict, url: str, head: str) -> None:
         "since": time.time(),
         "notice": None,
         "merge_policy_refusals": 0,
+        "required_checks": None,
+        "required_missing_since": None,
         # The reply to `!ship confirm` (or the fix notice) says it all already.
         "announced": True,
     })
@@ -1336,6 +1343,54 @@ def _classify_checks(rollup) -> tuple:
     return pending, failed, passed
 
 
+def _required_checks(root: str, base: str) -> list:
+    """
+    The check names `base` requires before a merge: its rulesets' and its
+    classic branch protection's. [] when neither can be read, which leaves the
+    gate judging only the checks that reported, as it did before.
+    """
+    branch = urllib.parse.quote(base or "", safe="")
+    if not branch:
+        return []
+    names = []
+    code, out, _ = _gh(root, "api", f"repos/{{owner}}/{{repo}}/rules/branches/{branch}")
+    if code == 0:
+        try:
+            for rule in json.loads(out or "[]") or []:
+                if isinstance(rule, dict) and rule.get("type") == "required_status_checks":
+                    for c in (rule.get("parameters") or {}).get("required_status_checks") or []:
+                        names.append((c or {}).get("context"))
+        except (ValueError, TypeError, AttributeError):
+            pass
+    code, out, _ = _gh(root, "api",
+                       f"repos/{{owner}}/{{repo}}/branches/{branch}/protection/required_status_checks")
+    if code == 0:
+        try:
+            data = json.loads(out or "{}") or {}
+            names += list(data.get("contexts") or [])
+            names += [(c or {}).get("context") for c in data.get("checks") or []]
+        except (ValueError, TypeError, AttributeError):
+            pass
+    return list(dict.fromkeys(n for n in names if isinstance(n, str) and n))
+
+
+def _reported_names(rollup) -> set:
+    """The names GitHub matches required checks against: a status's context, a job's name."""
+    return {(item.get("context") if item.get("__typename") == "StatusContext"
+             else item.get("name")) or "" for item in rollup or []}
+
+
+def _missing_required(workspace: str, marker: dict, rollup) -> list:
+    """Required checks that have not reported at all. Read once per checkpoint."""
+    required = marker.get("required_checks")
+    if required is None:
+        required = _required_checks(os.path.abspath(workspace), marker.get("base", ""))
+        marker["required_checks"] = required
+        _save_marker(workspace, marker)
+    reported = _reported_names(rollup)
+    return [name for name in required if name not in reported]
+
+
 def _advance_checks(workspace: str, marker: dict) -> None:
     """Checkpoint 1: the pull request's head commit."""
     root = os.path.abspath(workspace)
@@ -1416,6 +1471,28 @@ def _advance_checks(workspace: str, marker: dict) -> None:
                   " and the branch has no workflows under `.github/workflows/`.")
                + " The merge waits on CI passing, so nothing was merged. Add a "
                "workflow that runs on `pull_request`, or merge it yourself on GitHub.")
+        return
+
+    # GitHub refuses the merge while a required check has not reported, and
+    # says only "base branch policy prohibits the merge". veriform-ui PR #452:
+    # Snyk never reported on one push, and the gate merged, was refused, and
+    # stalled without naming it. A missing required check is still pending.
+    missing = _missing_required(workspace, marker, data.get("statusCheckRollup"))
+    if missing:
+        first = marker.get("required_missing_since")
+        if not first:
+            marker["required_missing_since"] = time.time()
+            _save_marker(workspace, marker)
+            return
+        if time.time() - first < ci_limits()["ci_gate_missing_check_secs"]:
+            return
+        names = ", ".join(f"`{n}`" for n in missing)
+        _stall(workspace, marker, f"A required check never reported on {_pr_label(marker)}.",
+               f"`{marker.get('base')}` requires {names}, which has not reported on "
+               f"`{head[:7]}` after {int(ci_limits()['ci_gate_missing_check_secs'])}s, "
+               f"so GitHub will refuse the merge. Every check that did report passed. "
+               f"Nothing was merged. Re-trigger it (an empty commit re-runs every check), "
+               f"then `!ship watch`.")
         return
 
     merged, merge_error = _squash_merge(root, str(pr), head)

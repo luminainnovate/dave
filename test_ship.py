@@ -1152,6 +1152,84 @@ def test_a_policy_refusal_that_lasts_still_stalls():
     check("with GitHub's reason", "policy prohibits" in (ship.pending_offer(w.root) or ""))
 
 
+RULES = "api repos/{owner}/{repo}/rules/branches/main"
+PROTECTION = "api repos/{owner}/{repo}/branches/main/protection/required_status_checks"
+SNYK = "security/snyk (luminainnovate)"
+
+
+def status_context(context, state="SUCCESS"):
+    return {"__typename": "StatusContext", "context": context, "state": state, "targetUrl": ""}
+
+
+def require(gh, ruleset=(), classic=()):
+    gh.script(RULES, [{"type": "required_status_checks", "parameters": {
+        "required_status_checks": [{"context": c} for c in ruleset]}}] if ruleset else [])
+    if classic:
+        gh.script(PROTECTION, {"contexts": list(classic), "checks": []})
+    else:
+        gh.script(PROTECTION, {"out": "", "err": "Branch not protected", "code": 1})
+
+
+def missing_since(w, secs):
+    marker = ship.read_marker(w.root)
+    marker["required_missing_since"] = time.time() - secs
+    ship._save_marker(w.root, marker)
+
+
+def test_a_required_check_that_has_not_reported_is_waited_for():
+    """veriform-ui PR #452: Snyk never reported on one push. Every reported
+    check passed, the gate merged, GitHub refused with only "base branch
+    policy prohibits the merge", and the stall never named Snyk."""
+    with FakeGh() as gh:
+        w = shipped(gh)
+        require(gh, ruleset=["test-proxy", SNYK])
+        gh.script("pr view", pr_view(w.head(), [check_run()]))
+        first = ship.advance(w.root)
+        second = ship.advance(w.root)
+        check("it waits", first == second == ship.STATE_AWAITING_CHECKS, (first, second))
+        check("without trying to merge", not gh.merges(), gh.merges())
+        check("the rules are read once", sum(1 for a in gh.argvs()
+                                             if a[:2] == ["api", RULES.split()[1]]) == 1)
+        gh.script("pr view", pr_view(w.head(), [check_run(), status_context(SNYK)]))
+        third = ship.advance(w.root)
+    check("and merges once it reports", third == ship.STATE_AWAITING_BASE, third)
+
+
+def test_a_required_check_that_never_reports_stalls_by_name():
+    with FakeGh() as gh:
+        w = shipped(gh)
+        require(gh, ruleset=["test-proxy"], classic=["test-proxy", SNYK])
+        gh.script("pr view", pr_view(w.head(), [check_run()]))
+        ship.advance(w.root)
+        missing_since(w, ship.ci_limits()["ci_gate_missing_check_secs"] + 1)
+        state = ship.advance(w.root)
+        notice = ship.pending_offer(w.root) or ""
+    check("it stalls", state == ship.STATE_STALLED, state)
+    check("naming the check", SNYK in notice, notice)
+    check("without trying to merge", not gh.merges(), gh.merges())
+
+
+def test_unreadable_branch_rules_leave_the_gate_as_it_was():
+    with FakeGh() as gh:
+        w = shipped(gh)
+        gh.script(RULES, {"out": "", "err": "HTTP 403", "code": 1})
+        gh.script(PROTECTION, {"out": "", "err": "HTTP 403", "code": 1})
+        gh.script("pr view", pr_view(w.head(), [check_run()]))
+        state = ship.advance(w.root)
+    check("it merges on the checks that reported", state == ship.STATE_AWAITING_BASE, state)
+
+
+def test_a_required_job_matches_by_its_job_name():
+    # A ruleset names a job (`backend`); the rollup's CheckRun carries it as
+    # `name`, with its workflow (`ci`) beside it.
+    with FakeGh() as gh:
+        w = shipped(gh)
+        require(gh, ruleset=["backend"])
+        gh.script("pr view", pr_view(w.head(), [check_run(name="backend")]))
+        state = ship.advance(w.root)
+    check("a reported job satisfies it", state == ship.STATE_AWAITING_BASE, state)
+
+
 def test_a_new_build_does_not_orphan_a_ship_in_flight():
     with FakeGh() as gh:
         w = shipped(gh)
