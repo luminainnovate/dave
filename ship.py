@@ -1141,7 +1141,18 @@ MAX_FILES_INVOLVED = 15
 # _ERROR_LINE_RE, so the record listed the noise above it instead (KAN-384,
 # veriform-ui PR #448: two fix rounds spent on stderr chatter while the cause,
 # a skipped probe, sat unread).
-_VERDICT_RE = re.compile(r"^\[strict\]|\bno tests? may (?:skip|be skipped)\b", re.I)
+#
+# A coverage threshold is the same kind of verdict: every test passed and the
+# job failed on `ERROR: Coverage for statements (90.55%) does not meet
+# "src/routes/common.ts" threshold (91%)`, the log's last line before the exit
+# code, under a dozen lines of stderr from tests that simulate outages. The log
+# never lists which statements are uncovered (KAN-401, veriform-ui PR #465: the
+# fix's design pass stopped to ask for them), so the record says where to look.
+_VERDICT_RE = re.compile(r"^\[strict\]|\bno tests? may (?:skip|be skipped)\b"
+                         r"|^ERROR: Coverage for \w+ \([\d.]+%\) does not meet\b", re.I)
+_COVERAGE_VERDICT_RE = re.compile(
+    r"^ERROR: Coverage for (?P<metric>\w+) \((?P<got>[\d.]+)%\) does not meet "
+    r"(?:\"(?P<file>[^\"]+)\"|(?P<scope>global)) threshold \((?P<want>[\d.]+)%\)", re.I)
 _VERDICT_ITEM_RE = re.compile(r"^\s*[-*]\s+\S")
 _ERROR_NOISE_RE = re.compile(r"^(?:stdout|stderr) \||^[✓√]\s|^\{\s*\"")
 _RUNNER_CHECKOUT_RE = re.compile(r"/home/runner/work/[^/\s]+/[^/\s]+/")
@@ -1617,6 +1628,15 @@ def _parse_failed_log(text: str) -> dict:
     return steps
 
 
+def _coverage_hint(match) -> str:
+    """What to do about a coverage verdict, since the log never names the lines."""
+    target = f"`{match.group('file')}`" if match.group("file") else "the code as a whole"
+    return (f"- every test passed: add tests for {target} ({match.group('metric').lower()} "
+            f"{match.group('got')}% < {match.group('want')}%). The log lists no uncovered "
+            f"statements; run the step's command and read its coverage report for them. "
+            f"Do not lower the threshold.")
+
+
 def _step_summary(lines: list) -> dict:
     """{command, errors, tail} for one failed step's log."""
     command = ""
@@ -1639,6 +1659,9 @@ def _step_summary(lines: list) -> dict:
         if _VERDICT_RE.search(cleaned):
             verdicts.append(cleaned)
             in_verdict = True
+            coverage = _COVERAGE_VERDICT_RE.match(cleaned)
+            if coverage:
+                verdicts.append(_coverage_hint(coverage))
             continue
         if in_verdict and _VERDICT_ITEM_RE.match(line):
             verdicts.append(cleaned)

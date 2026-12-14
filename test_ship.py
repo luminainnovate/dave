@@ -725,6 +725,36 @@ def test_a_strict_skip_verdict_leads_the_record():
     check("and it is in what chat shows", "no test may skip" in out, out)
 
 
+def test_a_coverage_threshold_verdict_leads_the_record_with_where_to_look():
+    """KAN-401, veriform-ui PR #465: every test passed, the job failed on a
+    per-file coverage threshold, and the fix's design pass stopped to ask for
+    the uncovered statements the log never lists."""
+    chatter = [f"[lease-renewal] tick failed: Error: Vault unreachable {i}" for i in range(30)]
+    log = step_log("backend", "Backend test suite", "npm run test:coverage", chatter + [
+        " Test Files  272 passed (272)",
+        "      Tests  3662 passed (3662)",
+        " % Coverage report from v8",
+        "Statements   : 84.58% ( 17061/20171 )",
+        'ERROR: Coverage for statements (90.55%) does not meet "src/routes/common.ts" threshold (91%)',
+        "##[error]Process completed with exit code 1.",
+    ])
+    errors = ship._steps_from_log(log)[0]["errors"]
+    check("the verdict comes first", errors[0].startswith("ERROR: Coverage for statements"),
+          errors[:2])
+    check("followed by where to look", errors[1].startswith("- every test passed")
+          and "`src/routes/common.ts`" in errors[1] and "90.55%" in errors[1]
+          and "coverage report" in errors[1], errors[1])
+    check("and not to lower the threshold", "Do not lower the threshold" in errors[1])
+    check("the cap still holds", len(errors) == ship.MAX_ERROR_LINES, len(errors))
+    out = ship._causes_markdown([{"name": "ci / backend", "conclusion": "FAILURE",
+                                  "steps": ship._steps_from_log(log)}], fenced=False, max_errors=5)
+    check("and it is in what chat shows", "does not meet" in out and "coverage report" in out, out)
+    glob = ship._steps_from_log(step_log("unit", "test", "vitest run --coverage", [
+        "ERROR: Coverage for lines (79%) does not meet global threshold (80%)",
+        "##[error]Process completed with exit code 1."]))[0]["errors"]
+    check("a global threshold reads as the whole code", "the code as a whole" in glob[1], glob)
+
+
 def test_the_record_says_how_many_errors_were_left_out():
     step = {"job": "unit", "step": "lint", "command": "npm run lint",
             "errors": [f"e{i}" for i in range(15)], "error_count": 665, "tail": []}
