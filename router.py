@@ -595,6 +595,7 @@ async def route_request(request: Request):
     is_streaming = body.get("stream", True)
     path = str(request.url.path)
     is_native = "/api/chat" in path
+    chat_id = request.headers.get(owui.CHAT_ID_HEADER, "")
 
     # --- Step 1: Fast classification (no LLM needed) ---
     classification = _classify_request(messages)
@@ -604,7 +605,7 @@ async def route_request(request: Request):
 
     if classification == "desktop":
         _set_expert_warm()
-        return await _forward_to_desktop(body, path, is_native, is_streaming)
+        return await _forward_to_desktop(body, path, is_native, is_streaming, chat_id)
 
     if classification == "background":
         return await _handle_locally(body, path, is_native, is_streaming, keep_alive="1m")
@@ -617,7 +618,7 @@ async def route_request(request: Request):
     # This ensures follow-up questions go to the expert without re-triaging.
     if _is_expert_warm():
         logger.info("Expert is warm — forwarding directly to desktop (skipping triage).")
-        return await _forward_to_desktop(body, path, is_native, is_streaming)
+        return await _forward_to_desktop(body, path, is_native, is_streaming, chat_id)
 
     # --- Step 3: LLM-based triage (complexity analysis) ---
     analysis = await analyze_request(messages)
@@ -626,7 +627,7 @@ async def route_request(request: Request):
     if analysis.get("complexity", 1) > COMPLEXITY_THRESHOLD:
         logger.info(f"Complexity {analysis['complexity']} > {COMPLEXITY_THRESHOLD}: Forwarding to desktop expert.")
         _set_expert_warm()
-        return await _forward_to_desktop(body, path, is_native, is_streaming)
+        return await _forward_to_desktop(body, path, is_native, is_streaming, chat_id)
 
     # Simple enough — handle locally on the Pi
     keep_alive = "5m" if analysis.get("followups") else "2m"
@@ -684,7 +685,8 @@ def _set_expert_warm(duration: int = 700):
     logger.info(f"Expert warm timer set for {duration}s.")
 
 
-async def _forward_to_desktop(body: dict, path: str, is_native: bool, is_streaming: bool):
+async def _forward_to_desktop(body: dict, path: str, is_native: bool, is_streaming: bool,
+                              chat_id: str = ""):
     """Forward a request to the desktop orchestrator, waking it via WoL if necessary."""
 
     # Ensure desktop is alive (wake + start if needed)
@@ -710,6 +712,9 @@ async def _forward_to_desktop(body: dict, path: str, is_native: bool, is_streami
         "X-Forwarded-By-Router": "true",
         "Content-Type": "application/json"
     }
+    # So the desktop can write a build's question into this chat later.
+    if chat_id:
+        headers[owui.CHAT_ID_HEADER] = chat_id
 
     logger.info(f"Forwarding to desktop: {target_url}")
 

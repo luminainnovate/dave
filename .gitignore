@@ -69,3 +69,6 @@ workflow_api.json
 cline-builder/staging/
 
 *.tar.gz
+
+# Open WebUI API key for owui_push.py
+.openwebui_api_key

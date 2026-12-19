@@ -26,6 +26,11 @@ Open WebUI 0.13 changed two things about the message list it sends.
 """
 import json
 
+# The chat a request came from. Open WebUI sends it only when it runs with
+# ENABLE_FORWARD_USER_INFO_HEADERS=true; the router passes it on, and the
+# orchestrator uses it to write a build's question into that chat (owui_push.py).
+CHAT_ID_HEADER = "X-OpenWebUI-Chat-Id"
+
 # Tool calls Open WebUI makes on its own, before the model is asked anything,
 # to put context in front of it (utils/middleware.py: preload_memory and
 # preload_skills). Their results are context for the turn, not the turn.

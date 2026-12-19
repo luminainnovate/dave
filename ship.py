@@ -163,11 +163,12 @@ def clear_marker(workspace: str) -> None:
 # =============================================================================
 #
 # What a build and the CI-fix queue did while nobody was asking: each issue
-# starting and finishing, each iteration inside a container. OpenWebUI cannot
-# be written to unprompted - every word reaches the chat as part of a reply -
-# so events are written here the moment they happen, and the next reply in
-# that conversation carries every one not yet shown, in order. On disk, next to
-# the marker, so a restart between the event and the next message loses none.
+# starting and finishing, each iteration inside a container. Events are written
+# here the moment they happen, and the next reply in that conversation carries
+# every one not yet shown, in order. A build's question cannot wait for that:
+# owui_push.py writes it into the Open WebUI chat at once, when it can. On
+# disk, next to the marker, so a restart between the event and the next message
+# loses none.
 
 EVENTS_NAME = "build_events.jsonl"
 EVENTS_SEEN_NAME = "build_events.seen"
@@ -211,8 +212,9 @@ def _read_events(workspace: str) -> list:
     return events
 
 
-def unseen_events(workspace: str) -> str:
-    """Every event since the last call, formatted for chat - and marks them seen."""
+def peek_unseen_events(workspace: str, heading: str = "📋 **Since your last message:**") -> tuple:
+    """Every event not yet shown, formatted for chat, and how many events have now
+    been written; pass that count to mark_events_seen once the text was shown."""
     events = _read_events(workspace)
     try:
         with open(_events_path(workspace, EVENTS_SEEN_NAME), "r", encoding="utf-8") as f:
@@ -223,13 +225,24 @@ def unseen_events(workspace: str) -> str:
         seen = 0
     new = events[seen:]
     if not new:
-        return ""
+        return "", len(events)
+    return _format_events(new, heading), len(events)
+
+
+def mark_events_seen(workspace: str, count: int) -> None:
     try:
         with open(_events_path(workspace, EVENTS_SEEN_NAME), "w", encoding="utf-8") as f:
-            f.write(str(len(events)))
+            f.write(str(count))
     except OSError as e:
         logger.warning(f"Could not mark build events seen: {e}")
-    return _format_events(new, "📋 **Since your last message:**")
+
+
+def unseen_events(workspace: str) -> str:
+    """Every event since the last call, formatted for chat - and marks them seen."""
+    text, count = peek_unseen_events(workspace)
+    if text:
+        mark_events_seen(workspace, count)
+    return text
 
 
 def recent_events(workspace: str, count: int = 8) -> str:
