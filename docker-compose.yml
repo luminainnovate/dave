@@ -26,6 +26,9 @@ services:
       - IMAGE_GENERATION_ENGINE=openai
       - OPENAI_API_BASE_URL=http://host.docker.internal:8000/v1
       - OPENAI_API_KEY=not-needed
+      # Sends X-OpenWebUI-Chat-Id, so a build's question can be written into
+      # the chat at once (owui_push.py; also set OPENWEBUI_URL/_API_KEY for the orchestrator)
+      - ENABLE_FORWARD_USER_INFO_HEADERS=true
       
       # Web Search (SearXNG) Integration
       - ENABLE_RAG_WEB_SEARCH=True

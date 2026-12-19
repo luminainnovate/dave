@@ -18,6 +18,7 @@ import jira_client
 import jira_runner
 import mover
 import owui
+import owui_push
 import repo_tools
 import ship
 import tracer
@@ -2043,8 +2044,26 @@ async def proxy_ollama(request: Request):
     announcing the finished build on its own - would mean swallowing the user's
     message to say it.
     """
+    await _remember_owui_chat(request)
     response = await _orchestrate(request)
     return await _attach_build_offer(request, response)
+
+
+async def _remember_owui_chat(request: Request) -> None:
+    """Note which Open WebUI chat the bound project is talked to from, so a
+    build's question can be written straight into it (owui_push.py)."""
+    try:
+        if not request.headers.get(owui.CHAT_ID_HEADER):
+            return
+        body = await _read_turn(request)
+        messages = body.get("messages", [])
+        if not _is_plain_user_turn(messages):
+            return
+        project_dir = _get_bound_project_dir(messages)
+        if project_dir:
+            await asyncio.to_thread(owui_push.remember_chat, project_dir, request.headers)
+    except Exception as e:  # noqa: BLE001 - a courtesy, never the user's reply
+        logger.warning(f"Could not note the Open WebUI chat: {e}")
 
 
 async def _attach_build_offer(request: Request, response):
@@ -2071,8 +2090,8 @@ async def _attach_build_offer(request: Request, response):
         if not project_dir:
             return response
         # What builds did since the last message, then any one-time offer.
-        # Unprompted messages are impossible in OpenWebUI, so this is the
-        # earliest a background event can reach the chat.
+        # Events already pushed into the chat (owui_push.py) are marked seen
+        # and are not repeated here.
         parts = [p for p in (ship.unseen_events(project_dir), ship.pending_offer(project_dir)) if p]
         if not parts:
             return response
@@ -3341,10 +3360,25 @@ async def internal_build_question(request: Request):
         text = _question_event(question, wait_secs)
         await asyncio.to_thread(ship.record_event, workspace, text, BUILD_QUESTION_MAX_CHARS + 400)
         await _comment_question_on_jira(workspace, question, wait_secs)
+        # Into the chat now, not above the next reply: the answer window is short.
+        # In the background, so a slow Open WebUI cannot time out the builder's post.
+        _push_tasks.add(task := asyncio.create_task(_push_question(workspace)))
+        task.add_done_callback(_push_tasks.discard)
         return JSONResponse(content={"status": "ok"})
     except Exception as e:
         logger.warning(f"Could not post a build question: {e}")
         return JSONResponse(status_code=400, content={"error": str(e)})
+
+
+_push_tasks: set = set()
+
+
+async def _push_question(workspace: str) -> None:
+    try:
+        if await owui_push.push_unseen_events(http_client, workspace):
+            logger.info("Pushed the build's question into its Open WebUI chat.")
+    except Exception as e:  # noqa: BLE001 - it still shows above the next reply
+        logger.warning(f"Could not push the build question: {e}")
 
 
 async def _comment_question_on_jira(workspace: str, question: str, wait_secs: int) -> None:

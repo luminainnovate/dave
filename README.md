@@ -676,11 +676,12 @@ work and default to Ollama. Inside Docker, **always** use `host.docker.internal`
 
 ### 7.4 Environment variables
 
-**`orchestrator.py`** — models are configured in code, not env. The only variable it reads:
+**`orchestrator.py`** — models are configured in code, not env. The variables it reads:
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `AGENT_CONFIG_PATH` | `cline-builder/agent_config.json` | Build pipeline config path. |
+| `OPENWEBUI_URL` / `OPENWEBUI_API_KEY` | `http://localhost:3000` / unset | Open WebUI as the desktop reaches it (set it to `http://<pi-ip>:3000` in the 2-device setup) and an API key from Settings → Account → API Keys. The key can instead go in `.openwebui_api_key` next to `orchestrator.py`, read at every push, so adding it needs no restart. With a key, and Open WebUI running with `ENABLE_FORWARD_USER_INFO_HEADERS=true` (as both compose files do), a build's question is written into its chat at once and open tabs reload. No key: it waits above your next reply. |
 
 **`cline-builder`** (injected by the orchestrator when it launches a build):
 
@@ -1002,7 +1003,7 @@ ComfyUI's `/history`. A background task sweeps idle ComfyUI RAM/VRAM every 5 min
 | `.cline_context/.design_pass` | Which design pass the last gate ran (`architect` or `bugfix`), so `!approve` and `!review` target the right document |
 | `.cline_context/.ship_pending` | Written when a build container exits with work on its branch — the branch, its base, and whether the offer has been shown. After `!ship confirm` it also holds the CI gate's state: the PR, the commit being checked, the squash commit, and any failure. Survives an orchestrator restart, which resumes the gate from it. Distinct from the root `.build_complete`, which is the agent's verdict on its own work |
 | `.cline_context/test_gate/` | A copy of every test-gate run's output, named `<time>_<container>_iter<n>_exit<code>.txt`, newest 20 kept. `.cline_logs/` is emptied when each build starts; these are not, so a gate verdict can still be read after the next issue's build has begun. Each gate event names its log |
-| `.cline_context/build_events.jsonl` | Progress from builds and the CI fix queue: each issue starting and finishing, each iteration, each test-gate verdict. OpenWebUI cannot be written to unprompted, so unseen events are shown above the next reply in that conversation; `!ship status` lists the latest. `build_events.seen` records how far the chat has read |
+| `.cline_context/build_events.jsonl` | Progress from builds and the CI fix queue: each issue starting and finishing, each iteration, each test-gate verdict. Unseen events are shown above the next reply in that conversation; a build's question is also written into the Open WebUI chat at once when the push is set up (see `owui_push.py`); `!ship status` lists the latest. `build_events.seen` records how far the chat has read |
 | `.cline_context/ci_failure.md` | The CI gate's failure record: each failed check, the step and command that failed, and the error lines from its log, triaged against the base branch into *introduced by this change*, *already failing before it* and *CI environment*. Reviewed before `!approve`, and edited to steer the fix. Flipped to RESOLVED once CI passes; rewritten by `!ship recheck` |
 | `.cline_context/jira_run.json` | The last `!jira` run: its Story, the subtask and phase it was on, what it delivered, and why it stopped. Read by `!jira status` |
 | `.cline_context/ship_design.md` | The approved design a shipped PR implements, frozen at `!ship confirm` so a fix build (which deletes `distill_*.md`) is still scoped by it |
