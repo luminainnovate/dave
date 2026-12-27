@@ -557,8 +557,8 @@ fails a delivery: it is reported in chat, and the next run covers that change to
 
 **How it works.** Claude Code runs headless on a throwaway export of the merged commit, with
 the pages and the diff since the last documented commit beside it. It has no shell, no web
-access and no Atlassian credentials, and may write only the page files. Dave checks each
-changed page and publishes it. **The committed source is sent to Anthropic**, unlike the rest
+access and no Atlassian credentials, and may write only the page files. A second pass checks
+what was written against the code, then Dave checks each changed page and publishes it. **The committed source is sent to Anthropic**, unlike the rest
 of the pipeline, which is local; nothing is sent for a project that is not bound.
 
 **People can edit the pages too.** Claude is told to keep their words unless the code now

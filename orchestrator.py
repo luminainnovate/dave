@@ -4458,7 +4458,7 @@ async def _write_docs(workspace: str) -> None:
     # A merge that lands during a run queues itself, and is taken here next.
     while docs_writer.pending(workspace):
         result = await asyncio.to_thread(docs_writer.run, workspace)
-        ship.record_event(workspace, result, limit=2000)
+        ship.record_event(workspace, result, limit=4000)
         logger.info(f"[Docs] {workspace}: {result[:200]}")
 
 
