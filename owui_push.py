@@ -24,7 +24,9 @@ Open WebUI endpoints used (backend/open_webui/routers/chats.py):
 - GET  /api/v1/chats/{id}                         history.currentId, models
 - POST /api/v1/chats/{id}/messages                {msg_id: message}; links the
                                                   message to its parentId and
-                                                  makes it the current one
+                                                  makes it the current one.
+                                                  Newer versions (seen in 0.14.3)
+                                                  want {"messages": {msg_id: message}}
 - POST /api/v1/chats/{id}/messages/{mid}/event    {"type": "chat:reload"}; the
                                                   open tab runs loadChat()
 """
@@ -128,6 +130,13 @@ async def push_message(client, chat: str, content: str) -> bool:
         }
         resp = await client.post(f"{url}/messages", headers=headers,
                                  json={message_id: message}, timeout=PUSH_TIMEOUT_SECS)
+        if resp.status_code == 422:
+            # A newer Open WebUI, refusing the bare map and storing nothing. In
+            # this order only: an older one would take the wrapped map for a
+            # message whose id is "messages".
+            resp = await client.post(f"{url}/messages", headers=headers,
+                                     json={"messages": {message_id: message}},
+                                     timeout=PUSH_TIMEOUT_SECS)
         resp.raise_for_status()
     except Exception as e:  # noqa: BLE001
         logger.warning(f"Could not push to Open WebUI chat {chat}: {e}")
