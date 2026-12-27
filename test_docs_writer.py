@@ -131,7 +131,8 @@ def test_first_run_writes_pages_under_the_bound_one():
     seen = {}
 
     def writer(folder, prompt):
-        seen.update(prompt=prompt, repo=os.listdir(os.path.join(folder, "repo")), folder=folder)
+        seen.setdefault("prompt", prompt)
+        seen.update(repo=os.listdir(os.path.join(folder, "repo")), folder=folder)
         return new_page(folder, prompt)
     text = run(project, client, writer)
     page = next(p for p in site.pages.values() if p["title"] == "App setup")
@@ -153,7 +154,7 @@ def test_a_later_change_updates_the_page_in_place():
     seen = {}
 
     def writer(folder, prompt):
-        seen["prompt"] = prompt
+        seen.setdefault("prompt", prompt)
         with open(os.path.join(folder, "change.diff")) as f:
             seen["diff"] = f.read()
         path = os.path.join(folder, "pages", f"{pid}.xhtml")
@@ -174,11 +175,47 @@ def test_pages_outside_the_bound_one_are_never_shown_or_written():
     project, site, client = bound()
 
     def writer(folder, prompt):
-        check("not in the folder", os.listdir(os.path.join(folder, "pages")) == [])
+        shown.append(os.listdir(os.path.join(folder, "pages")))
         write(folder, "900.xhtml", "<!-- title: Someone else's page -->\n<p>taken over</p>")
         return ""
+    shown = []
     run(project, client, writer)
+    check("not in the folder", shown[0] == [], shown)
     check("their page is as it was", site.body("900") == "<p>not ours</p>")
+
+
+def test_what_was_written_is_fact_checked_before_it_is_published():
+    project, site, client = bound()
+    site.add("200", "Untouched", "100", "<p>same</p>")
+    prompts = []
+
+    def writer(folder, prompt):
+        prompts.append(prompt)
+        check("nothing is published yet", site.writes == [], site.writes)
+        claim = "Passwords are kept here." if len(prompts) == 1 else "Zitadel keeps passwords."
+        write(folder, "auth.xhtml", f"<!-- title: Auth -->\n<p>{claim}</p>")
+        return "First summary." if len(prompts) == 1 else "Second."
+    text = run(project, client, writer)
+    check("one extra pass", len(prompts) == 2, len(prompts))
+    check("told which pages changed, and only those",
+          "pages/auth.xhtml" in prompts[1] and "200.xhtml" not in prompts[1], prompts[1])
+    page = next(p for p in site.pages.values() if p["title"] == "Auth")
+    check("the corrected text is what is published",
+          site.body(page["id"]) == "<p>Zitadel keeps passwords.</p>", site.body(page["id"]))
+    check("the summary is the writer's", "First summary." in text and "Second." not in text, text)
+
+
+def test_no_fact_check_when_nothing_changed():
+    project, _site, client = bound()
+    calls = []
+    run(project, client, lambda *a: calls.append(1) or "")
+    check("one pass", len(calls) == 1, calls)
+
+
+def test_a_long_summary_ends_on_a_whole_sentence():
+    text = docs_writer._shorten("One sentence here. " * 100)
+    check("cut", len(text) <= docs_writer.MAX_SUMMARY_CHARS + 5, len(text))
+    check("cleanly", text.endswith("here. […]"), text[-30:])
 
 
 def test_a_page_confluence_would_refuse_goes_back_to_be_corrected():
@@ -187,12 +224,12 @@ def test_a_page_confluence_would_refuse_goes_back_to_be_corrected():
 
     def writer(folder, prompt):
         prompts.append(prompt)
-        body = "<p>open" if len(prompts) == 1 else "<p>closed</p>"
+        body = "<p>open" if len(prompts) < 3 else "<p>closed</p>"
         write(folder, "a.xhtml", f"<!-- title: A -->\n{body}")
         return ""
     run(project, client, writer)
     check("asked again, naming the file and fault",
-          len(prompts) == 2 and "pages/a.xhtml: not well-formed" in prompts[1], prompts[1:])
+          len(prompts) == 3 and "pages/a.xhtml: not well-formed" in prompts[2], prompts[1:])
     check("the corrected page is published", site.writes == [("POST", "A")], site.writes)
 
 
