@@ -24,6 +24,10 @@ Setup, once:
   3. python3 jira_auth.py login       # opens the browser, saves the token
      python3 jira_auth.py check       # proves it works: prints who Dave is
 
+For the Confluence documentation step (`!docs`), the same app also needs
+Permissions -> Confluence API: read:page:confluence, write:page:confluence.
+Then sign in again with `python3 jira_auth.py login --confluence`.
+
 Standard library only, so `login` runs from any Python without a venv.
 """
 import argparse
@@ -45,9 +49,13 @@ AUTHORIZE_URL = "https://auth.atlassian.com/authorize"
 TOKEN_URL = "https://auth.atlassian.com/oauth/token"
 RESOURCES_URL = "https://api.atlassian.com/oauth/token/accessible-resources"
 API_ROOT = "https://api.atlassian.com/ex/jira"
+CONFLUENCE_API_ROOT = "https://api.atlassian.com/ex/confluence"
 
 # offline_access is what makes Atlassian issue a refresh token at all.
 SCOPES = ("read:jira-work", "write:jira-work", "read:jira-user", "offline_access")
+# Asked for only by `login --confluence`: Atlassian expects an app to request only
+# scopes it was given, so an app set up for Jira alone must keep signing in.
+CONFLUENCE_SCOPES = ("read:page:confluence", "write:page:confluence")
 
 CALLBACK_PORT = 8765
 REDIRECT_URI = f"http://localhost:{CALLBACK_PORT}/callback"
@@ -204,11 +212,11 @@ def write_store(path: str, data: dict) -> None:
 # The OAuth exchange
 # --------------------------------------------------------------------------- #
 
-def authorize_url(client_id: str, state: str) -> str:
+def authorize_url(client_id: str, state: str, confluence: bool = False) -> str:
     query = urllib.parse.urlencode({
         "audience": "api.atlassian.com",
         "client_id": client_id,
-        "scope": " ".join(SCOPES),
+        "scope": " ".join(SCOPES + (CONFLUENCE_SCOPES if confluence else ())),
         "redirect_uri": REDIRECT_URI,
         "state": state,
         "response_type": "code",
@@ -250,6 +258,8 @@ def pick_site(access_token: str, base_url: str = "") -> dict:
     if not payload:
         raise JiraAuthError("The approval covers no Jira site. Run login again and pick "
                             "the site on Atlassian's consent screen.")
+    # A site reached through both Jira and Confluence can be listed once for each.
+    payload = list({(s.get("id"), s.get("url")): s for s in payload}.values())
     want = base_url.rstrip("/").lower()
     if want:
         for site in payload:
@@ -400,11 +410,20 @@ class JiraAuth:
         self._data = updated
         return updated["access_token"]
 
-    def request(self, method: str, path: str, body: dict | None = None) -> tuple:
-        """(status, JSON) for a Jira REST path such as `/rest/api/3/myself`.
+    @property
+    def covers_confluence(self) -> bool:
+        """Whether the saved sign-in was given the Confluence scopes."""
+        return set(CONFLUENCE_SCOPES) <= set(self._load().get("scope", "").split())
+
+    def request(self, method: str, path: str, body: dict | None = None,
+                product: str = "jira") -> tuple:
+        """(status, JSON) for a Jira REST path such as `/rest/api/3/myself`, or
+        with product="confluence" a Confluence one such as `/wiki/api/v2/pages`.
         A 401 is retried once with a forced refresh: the token may have been
         revoked server-side before its stated expiry."""
-        url = f"{self.api_base}{path}"
+        base = (f"{CONFLUENCE_API_ROOT}/{self.cloud_id}" if product == "confluence"
+                else self.api_base)
+        url = f"{base}{path}"
         for attempt in (0, 1):
             token = self.access_token(force_refresh=attempt == 1)
             status, payload = _http(method, url,
@@ -479,11 +498,15 @@ def code_from_pasted_url(pasted: str, state: str) -> str:
     return code
 
 
-def login(env_path: str, timeout: int = 300, paste: bool = False) -> dict:
+def login(env_path: str, timeout: int = 300, paste: bool = False,
+          confluence: bool = False) -> dict:
     env = load_env(env_path)
     client_id, secret = _client(env)
     state = secrets.token_urlsafe(24)
-    url = authorize_url(client_id, state)
+    path = store_path(env_path, env)
+    # Signing in again must not quietly drop Confluence from a sign-in that had it.
+    confluence = confluence or CONFLUENCE_SCOPES[0] in _saved_scopes(path)
+    url = authorize_url(client_id, state, confluence)
     print("Open this link and approve Agent DAVE for your Jira site:\n")
     print(f"  {url}\n")
     if not paste:
@@ -505,9 +528,15 @@ def login(env_path: str, timeout: int = 300, paste: bool = False) -> dict:
     tokens = exchange_code(client_id, secret, code)
     site = pick_site(tokens["access_token"], env.get("JIRA_BASE_URL", ""))
     record = _record(tokens, site)
-    path = store_path(env_path, env)
     write_store(path, record)
     return {"store": path, "site_url": record["site_url"], "cloud_id": record["cloud_id"]}
+
+
+def _saved_scopes(path: str) -> list:
+    try:
+        return read_store(path).get("scope", "").split()
+    except JiraAuthError:  # an unreadable store is what login is about to replace
+        return []
 
 
 def check(env_path: str) -> str:
@@ -515,7 +544,8 @@ def check(env_path: str) -> str:
     status, me = auth.request("GET", "/rest/api/3/myself")
     if status != 200:
         raise JiraAuthError(f"Jira answered HTTP {status}: {_error_text(me)}")
-    return f"{me.get('displayName', '?')} on {auth.site_url}"
+    return (f"{me.get('displayName', '?')} on {auth.site_url}"
+            f"{' (Confluence too)' if auth.covers_confluence else ''}")
 
 
 def main(argv=None) -> int:
@@ -526,10 +556,12 @@ def main(argv=None) -> int:
     parser.add_argument("--paste", action="store_true",
                         help="login: paste the callback address instead of listening on "
                              f"port {CALLBACK_PORT} (browser on another machine)")
+    parser.add_argument("--confluence", action="store_true",
+                        help="login: also ask for the Confluence scopes, for `!docs`")
     args = parser.parse_args(argv)
     try:
         if args.command == "login":
-            info = login(args.env, paste=args.paste)
+            info = login(args.env, paste=args.paste, confluence=args.confluence)
             print(f"\nSigned in to {info['site_url']} (cloud id {info['cloud_id']}).")
             print(f"Saved to {info['store']}.")
         print(f"Jira sees Dave as: {check(args.env)}")
