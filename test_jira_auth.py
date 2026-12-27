@@ -271,6 +271,32 @@ def test_pick_site_matches_base_url():
         check("ambiguity asks for JIRA_BASE_URL", "JIRA_BASE_URL" in str(e), str(e))
 
 
+def test_one_site_listed_for_two_products_is_one_site():
+    fake = FakeAtlassian((200, [{**SITE, "scopes": ["read:jira-work"]},
+                                {**SITE, "scopes": ["read:page:confluence"]}]))
+    site = with_fake(fake, lambda: jira_auth.pick_site("tok", ""))
+    check("no JIRA_BASE_URL needed to tell them apart", site["id"] == SITE["id"], site)
+
+
+def test_confluence_is_asked_for_only_on_request():
+    check("a plain sign-in asks for Jira alone",
+          "confluence" not in jira_auth.authorize_url("cid", "s"))
+    url = jira_auth.authorize_url("cid", "s", confluence=True)
+    check("--confluence asks for both", "write%3Apage%3Aconfluence" in url
+          and "write%3Ajira-work" in url, url)
+
+
+def test_confluence_requests_go_to_its_own_gateway():
+    _root, env_path = workspace(store={**signed_in(3600),
+                                       "scope": " ".join(jira_auth.CONFLUENCE_SCOPES)})
+    fake = FakeAtlassian((200, {}))
+    auth = jira_auth.JiraAuth.from_env(env_path)
+    with_fake(fake, lambda: auth.request("GET", "/wiki/api/v2/pages/1", product="confluence"))
+    check("same site, Confluence API", fake.calls[0]["url"] ==
+          "https://api.atlassian.com/ex/confluence/cloud-123/wiki/api/v2/pages/1", fake.calls)
+    check("the sign-in is known to cover it", auth.covers_confluence)
+
+
 def test_request_retries_a_401_once_with_a_forced_refresh():
     _root, env_path = workspace(store=signed_in(3600))
     fake = FakeAtlassian(

@@ -541,6 +541,41 @@ integration at developer.atlassian.com/console/myapps with callback
 machine) and `python3 jira_auth.py check`. Approve **as the Atlassian account that uses
 Jira**: an address without Jira access on the site gets "Access denied".
 
+### Confluence: documentation that keeps up with the code
+
+| Command | Effect | Notes |
+|---|---|---|
+| `!docs bind <page address>` | Turns the step on for this project: its documentation lives directly under that Confluence page. | Writes nothing yet. Kept per project. |
+| `!docs` | Brings the pages up to date with the default branch on `origin`. The first run surveys the whole project and writes the initial set. | Runs in the background, beside builds. |
+| `!docs full` | Goes over the whole project again rather than the latest change. | |
+| `!docs status` | What is documented, what is running or waiting, and the last result. | |
+| `!docs off` | Unbinds. | The pages stay as they are. |
+
+**When it runs.** Last, after every change that merges and goes green on the base branch,
+whether shipped by hand or by `!jira`. It never holds up the next subtask, and a failure never
+fails a delivery: it is reported in chat, and the next run covers that change too.
+
+**How it works.** Claude Code runs headless on a throwaway export of the merged commit, with
+the pages and the diff since the last documented commit beside it. It has no shell, no web
+access and no Atlassian credentials, and may write only the page files. Dave checks each
+changed page and publishes it. **The committed source is sent to Anthropic**, unlike the rest
+of the pipeline, which is local; nothing is sent for a project that is not bound.
+
+**People can edit the pages too.** Claude is told to keep their words unless the code now
+contradicts them, and a page someone saves during a run is left alone. Every page directly
+under the bound one is in scope, so keep anything Claude should not touch elsewhere.
+Dave cannot delete, rename or move a page.
+
+**Setting up.** Once:
+
+1. Add the Confluence API scopes `read:page:confluence` and `write:page:confluence` to the
+   OAuth app below, then run `python3 jira_auth.py login --confluence`.
+2. Sign Claude Code in on the orchestrator's machine: run `claude`, then `/login`.
+3. Make a Confluence page for the documentation, then `!docs bind <its address>` and `!docs`.
+
+`DOCS_CLAUDE_MODEL` (default `sonnet`) picks the model, `DOCS_TIMEOUT_SECS` (3600) the
+longest one run may take, and `DOCS_CLAUDE_BIN` the `claude` to use.
+
 ### Repository editing & pull requests
 
 | Command | Effect | Notes |
@@ -563,11 +598,11 @@ containment-checked, blocking `../` and symlinks pointing out of the project. `.
 raising a PR is outward-facing, so it happens only when you run `!pr`.
 
 **Matching rules.** Substring match, first wins, in a fixed `if/elif` order:
-`!lock` → `!unlock` → `!code` → `!general` → `!jira` → `!move` → `!architect` → `!bugfix` → `!approve` →
+`!lock` → `!unlock` → `!code` → `!general` → `!jira` → `!docs` → `!move` → `!architect` → `!bugfix` → `!approve` →
 `!review` → `!build` → `!clone` → `!write`/`!readonly` → `!undo` → `!diff` → `!pr` → `!ship` → `!stop` →
 `!status` →
 `!logs`. So *"Should I run !build or !status?"* triggers `!build`, and *"!code let's !build
-this"* runs `!code` only. `!clone`, `!jira`, `!pr` and `!ship` are prefix-matched. Background
+this"* runs `!code` only. `!clone`, `!jira`, `!docs`, `!pr` and `!ship` are prefix-matched. Background
 title/tag/summary pings from Open WebUI never trigger commands.
 
 ---
@@ -974,6 +1009,8 @@ ComfyUI's `/history`. A background task sweeps idle ComfyUI RAM/VRAM every 5 min
 ├── jira_auth.py               # 🎫 OAuth 2.0 sign-in to Jira Cloud (login / check)
 ├── jira_client.py             # 🎫 Story + subtasks, transitions, comments, ADF → Markdown
 ├── jira_runner.py             # 🎫 `!jira`: one Story's subtasks, delivered in order
+├── confluence_client.py       # 📚 Read, create and update Confluence pages
+├── docs_writer.py             # 📚 `!docs`: Claude keeps the Confluence pages current
 ├── cline-builder/
 │   ├── distill.py             #   4 design passes, budget solver, --replan, --test-command
 │   ├── entrypoint.sh          #   Iterative build → review → verify → safety → test gate
@@ -1006,6 +1043,7 @@ ComfyUI's `/history`. A background task sweeps idle ComfyUI RAM/VRAM every 5 min
 | `.cline_context/build_events.jsonl` | Progress from builds and the CI fix queue: each issue starting and finishing, each iteration, each test-gate verdict. Unseen events are shown above the next reply in that conversation; a build's question is also written into the Open WebUI chat at once when the push is set up (see `owui_push.py`); `!ship status` lists the latest. `build_events.seen` records how far the chat has read |
 | `.cline_context/ci_failure.md` | The CI gate's failure record: each failed check, the step and command that failed, and the error lines from its log, triaged against the base branch into *introduced by this change*, *already failing before it* and *CI environment*. Reviewed before `!approve`, and edited to steer the fix. Flipped to RESOLVED once CI passes; rewritten by `!ship recheck` |
 | `.cline_context/jira_run.json` | The last `!jira` run: its Story, the subtask and phase it was on, what it delivered, and why it stopped. Read by `!jira status` |
+| `.cline_context/docs.json` | The Confluence page this project is bound to, the last commit documented, any waiting, and the last result. Read by `!docs status` |
 | `.cline_context/ship_design.md` | The approved design a shipped PR implements, frozen at `!ship confirm` so a fix build (which deletes `distill_*.md`) is still scoped by it |
 | `.cline_context/.session_state.md` | Regenerated each phase; the agent's first read every step |
 | `.cline_context/.build_issues.md` | Accumulated failures; drives re-planning and the next iteration |

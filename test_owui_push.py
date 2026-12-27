@@ -45,11 +45,13 @@ class Resp:
 
 
 class FakeOpenWebUI:
-    def __init__(self, current=None, get_status=200, post_status=200, event_fails=False):
+    def __init__(self, current=None, get_status=200, post_status=200, event_fails=False,
+                 wants_wrapped=False):
         current = current or {"id": "a1", "role": "assistant", "done": True}
         self.chat = {"chat": {"models": ["dave"], "history": {
             "currentId": current["id"], "messages": {current["id"]: current}}}}
         self.get_status, self.post_status, self.event_fails = get_status, post_status, event_fails
+        self.wants_wrapped = wants_wrapped
         self.gets, self.posts = [], []
 
     async def get(self, url, headers=None, timeout=None):
@@ -60,6 +62,8 @@ class FakeOpenWebUI:
         self.posts.append((url, headers, json))
         if url.endswith("/event") and self.event_fails:
             raise RuntimeError("socket down")
+        if self.wants_wrapped and url.endswith("/messages") and "messages" not in json:
+            return Resp({"detail": "Field required"}, 422)
         return Resp({}, self.post_status)
 
 
@@ -97,6 +101,27 @@ def test_a_question_is_written_into_the_chat_and_tabs_reload():
         check("then tells open tabs to reload",
               url.endswith(f"/messages/{mid}/event") and body["type"] == "chat:reload", (url, body))
     check("and the next reply does not repeat it", ship.unseen_events(ws) == "")
+
+
+def test_a_newer_open_webui_gets_the_message_in_the_shape_it_wants():
+    ws = workspace()
+    ship.record_event(ws, "❓ question")
+    client = FakeOpenWebUI(wants_wrapped=True)
+    check("pushed", push(client, ws) is True)
+    bodies = [body for url, _, body in client.posts if url.endswith("/messages")]
+    check("the bare map first, the wrapped one once refused",
+          len(bodies) == 2 and "messages" not in bodies[0]
+          and bodies[1] == {"messages": bodies[0]}, bodies)
+    check("not repeated", ship.unseen_events(ws) == "")
+
+
+def test_an_older_open_webui_is_never_sent_the_wrapped_map():
+    ws = workspace()
+    ship.record_event(ws, "❓ question")
+    client = FakeOpenWebUI()
+    push(client, ws)
+    check("only the bare map", not any("messages" in body for _, _, body in client.posts),
+          client.posts)
 
 
 def test_the_key_can_come_from_a_file_read_at_push_time():

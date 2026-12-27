@@ -41,6 +41,7 @@ import urllib.parse
 
 from typing import Optional
 
+import docs_writer
 from repo_tools import (_checkout_base, _current_branch, _default_branch, _git,
                         _is_git_repo, _is_linked_worktree)
 
@@ -1615,6 +1616,10 @@ def _integrated(workspace: str, marker: dict, sha: str, note: str) -> None:
     if marker.get("pr_url"):
         lines.append(f"- {marker['pr_url']}")
     lines += ["", f"The workspace is on `{base}`."]
+    # The last step of a delivery. Queued here rather than where the state is
+    # polled, because announcing the result deletes the marker that says it.
+    if docs_writer.queue(workspace, sha):
+        lines += ["", "📚 Claude is updating the Confluence documentation (`!docs status`)."]
     _notify(workspace, marker, STATE_INTEGRATED, "\n".join(lines))
 
 

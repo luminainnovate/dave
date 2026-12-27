@@ -13,6 +13,8 @@ from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse, JSONResponse
 from typing import Optional
 
+import confluence_client
+import docs_writer
 import jira_auth
 import jira_client
 import jira_runner
@@ -1082,6 +1084,9 @@ async def lifespan(app: FastAPI):
         _resume_ci_gate()
     except Exception as e:
         logger.error(f"[CI Gate] Could not resume: {e}")
+    # So does documentation still owed for a merge.
+    for workspace in docs_writer.pending_workspaces("conversations"):
+        _start_docs_if_due(workspace)
 
     yield
     cleanup_task.cancel()
@@ -2290,7 +2295,7 @@ async def _orchestrate(request: Request):
                                 "!bugfix", "!approve", "!review", "!restore",
                                 "!lock", "!unlock",
                                 "!write", "!readonly", "!undo", "!diff", "!pr",
-                                "!ship", "!jira", "!answer"]
+                                "!ship", "!jira", "!docs", "!answer"]
         is_maintenance_followup = False
         if is_background_task and len(messages) >= 3:
             prev_user_msg = messages[-3].get("content", "").lower() if messages[-3].get("role") == "user" else ""
@@ -2357,6 +2362,11 @@ async def _orchestrate(request: Request):
             logger.info(f"Command: Jira ({rest or 'status'}).")
             jira_msg = await _handle_jira_command(messages, rest)
             return _command_response(jira_msg, is_streaming, is_native)
+        elif prompt_lower.lstrip().startswith("!docs"):
+            rest = messages[-1].get("content", "").strip()[len("!docs"):].strip()
+            logger.info(f"Command: Docs ({rest or 'update'}).")
+            docs_msg = await _handle_docs_command(_get_bound_project_dir(messages), rest)
+            return _command_response(docs_msg, is_streaming, is_native)
         elif "!move" in prompt_lower:
             logger.info("Command: Move initiated.")
             # VS Code only opens when explicitly requested via `!move --open`.
@@ -4099,6 +4109,9 @@ async def _ci_watch(workspace: str) -> None:
             await asyncio.sleep(ship.ci_limits()["ci_gate_poll_secs"])
     except asyncio.CancelledError:
         logger.info(f"[CI Gate] Watcher for {workspace} cancelled.")
+        return
+    # Whoever polled last, a merge that went green has queued its documentation.
+    _start_docs_if_due(workspace)
 
 
 def _resume_ci_gate() -> None:
@@ -4418,6 +4431,85 @@ async def _handle_jira_command(messages: list, rest: str) -> str:
             f"and is commented on its subtask in Jira.\n\n"
             f"- **Where it is:** `!jira status`\n"
             f"- **Stop:** `!jira stop`")
+
+
+# =============================================================================
+# LIVING DOCUMENTATION (`!docs`)
+# =============================================================================
+#
+# docs_writer does the work; this starts it, one run per workspace at a time. It
+# uses neither the GPU nor the workspace's files, so it runs beside a build.
+
+_docs_tasks: dict = {}
+
+
+def _docs_running(workspace: str) -> bool:
+    task = _docs_tasks.get(os.path.abspath(workspace))
+    return bool(task) and not task.done()
+
+
+def _start_docs_if_due(workspace: str) -> None:
+    workspace = os.path.abspath(workspace)
+    if docs_writer.pending(workspace) and not _docs_running(workspace):
+        _docs_tasks[workspace] = asyncio.create_task(_write_docs(workspace))
+
+
+async def _write_docs(workspace: str) -> None:
+    # A merge that lands during a run queues itself, and is taken here next.
+    while docs_writer.pending(workspace):
+        result = await asyncio.to_thread(docs_writer.run, workspace)
+        ship.record_event(workspace, result, limit=2000)
+        logger.info(f"[Docs] {workspace}: {result[:200]}")
+
+
+async def _handle_docs_command(project_dir: str | None, rest: str) -> str:
+    if not project_dir:
+        return "⚠️ **No project bound.** Run `!clone <repo-url>` first."
+    verb, _, argument = rest.partition(" ")
+    verb = verb.lower()
+
+    if verb == "status":
+        return docs_writer.status(project_dir, _docs_running(project_dir))
+
+    if verb == "off":
+        return ("📚 **Documentation is off for this project.** The pages stay as they are."
+                if docs_writer.unbind(project_dir) else
+                docs_writer.status(project_dir, False))
+
+    if verb == "bind":
+        page_id = confluence_client.page_id_from(argument)
+        if not page_id:
+            return ("⚠️ **Which page?** Open it in Confluence and copy the full address: "
+                    "`!docs bind https://<site>.atlassian.net/wiki/spaces/…/pages/123456/…`")
+        try:
+            client = await asyncio.to_thread(confluence_client.ConfluenceClient)
+            page = await asyncio.to_thread(client.page, page_id)
+        except (confluence_client.ConfluenceError, jira_auth.JiraAuthError) as e:
+            return f"❌ **Could not read that page.** {e}"
+        docs_writer.bind(project_dir, page)
+        return (f"📚 **Documentation will live under [{page['title']}]({page['url']}).**\n\n"
+                f"Every change that merges and goes green now updates the pages directly "
+                f"under it. Claude reads the merged source to do so.\n\n"
+                f"- **Write the first set now:** `!docs`\n"
+                f"- **Where it is:** `!docs status`\n"
+                f"- **Turn it off:** `!docs off`")
+
+    if verb not in ("", "full"):
+        return (f"⚠️ **`{verb}` is not a `!docs` command.**\n\n"
+                f"- `!docs` brings the pages up to date with the default branch\n"
+                f"- `!docs full` goes over the whole project again\n"
+                f"- `!docs bind <page address>`, `!docs status`, `!docs off`")
+
+    if not docs_writer.read_state(project_dir).get("page_id"):
+        return docs_writer.status(project_dir, False)
+    try:
+        sha = await asyncio.to_thread(docs_writer.latest_commit, project_dir)
+    except docs_writer.DocsError as e:
+        return f"❌ **Nothing started.** {e}"
+    docs_writer.queue(project_dir, sha, full=verb == "full")
+    _start_docs_if_due(project_dir)
+    return (f"📚 **Documenting `{sha[:7]}`.** Claude is reading the project; the result is "
+            f"shown above your next reply. `!docs status` says where it is.")
 
 
 # How long the safety monitor waits for a just-launched build container to
